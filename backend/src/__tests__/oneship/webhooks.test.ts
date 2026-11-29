@@ -633,4 +633,52 @@ describe('OneShip Authenticated Webhook Ingestion & API Key Management', () => {
     expect(outsiderLogs.statusCode).toBe(200);
     expect(outsiderLogs.json().data).toHaveLength(0);
   });
+
+  it('8. returns 422 and logs REJECTED_STALE_TIMESTAMP when timestamp is outside replay window (and allows when window=0)', async () => {
+    const prevWindow = process.env.ONESHIP_WEBHOOK_REPLAY_WINDOW_HOURS;
+    delete process.env.ONESHIP_WEBHOOK_REPLAY_WINDOW_HOURS;
+
+    try {
+      const staleTimestamp = new Date(Date.now() - 80 * 3600_000).toISOString();
+      const staleRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/oneship/webhooks/events',
+        headers: { 'X-API-Key': TRANSPORTER_RAW_KEY },
+        payload: {
+          ...validPayload,
+          timestamp: staleTimestamp,
+        },
+      });
+
+      expect(staleRes.statusCode).toBe(422);
+      expect(staleRes.json()).toEqual({
+        data: null,
+        error: 'Webhook timestamp outside allowed replay window',
+      });
+      expect(state.integrationEvents).toHaveLength(1);
+      expect(state.integrationEvents[0]).toMatchObject({
+        status: 'REJECTED_STALE_TIMESTAMP',
+        errorMessage: 'Webhook timestamp outside allowed replay window',
+      });
+
+      // Setting ONESHIP_WEBHOOK_REPLAY_WINDOW_HOURS=0 disables the replay-window guard
+      process.env.ONESHIP_WEBHOOK_REPLAY_WINDOW_HOURS = '0';
+      const allowedRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/oneship/webhooks/events',
+        headers: { 'X-API-Key': TRANSPORTER_RAW_KEY },
+        payload: {
+          ...validPayload,
+          timestamp: staleTimestamp,
+        },
+      });
+      expect(allowedRes.statusCode).toBe(201);
+    } finally {
+      if (prevWindow === undefined) {
+        delete process.env.ONESHIP_WEBHOOK_REPLAY_WINDOW_HOURS;
+      } else {
+        process.env.ONESHIP_WEBHOOK_REPLAY_WINDOW_HOURS = prevWindow;
+      }
+    }
+  });
 });

@@ -1023,4 +1023,106 @@ describe('OneShip DiscrepancyOrchestrator (idempotency & side effects)', () => {
       },
     });
   });
+
+  it('detects unit mismatch (MEDIUM) when Invoice & Packing List quantities match numerically but units differ', () => {
+    const invoice = makeInvoiceDoc({
+      quantity: field(100),
+      unit: field('units'),
+    });
+    const packingList = makePackingListDoc({
+      quantity: field(100),
+      unit: field('cartons'),
+    });
+
+    const result = compareShipmentDocuments({
+      documents: [invoice, packingList],
+    });
+
+    const unitDisc = result.find((d) => d.fieldName === 'unit');
+    expect(unitDisc).toBeDefined();
+    expect(unitDisc).toMatchObject({
+      fieldName: 'unit',
+      discrepancyType: 'MISMATCH',
+      severity: 'MEDIUM',
+      valueA: 'units',
+      valueB: 'cartons',
+    });
+
+    // Normalized synonyms (pcs vs units, ctn vs boxes) should NOT flag a mismatch
+    const matchingResult = compareShipmentDocuments({
+      documents: [
+        makeInvoiceDoc({ quantity: field(100), unit: field('pcs') }),
+        makePackingListDoc({ quantity: field(100), unit: field('EACH') }),
+      ],
+    });
+    expect(matchingResult.find((d) => d.fieldName === 'unit')).toBeUndefined();
+  });
+
+  it('detects countryOfOrigin conflict (MEDIUM) against shipment originCountry using ISO-2 <-> full country name normalization', () => {
+    const invoiceConflict = makeInvoiceDoc({
+      countryOfOrigin: field('China'),
+    });
+    const packingConflict = makePackingListDoc({
+      countryOfOrigin: field('DE'),
+    });
+
+    const conflictResult = compareShipmentDocuments({
+      documents: [invoiceConflict, packingConflict],
+      shipment: {
+        originCountry: 'IN',
+      },
+    });
+
+    const originConflicts = conflictResult.filter((d) => d.fieldName === 'countryOfOrigin');
+    expect(originConflicts).toHaveLength(2);
+    for (const disc of originConflicts) {
+      expect(disc.discrepancyType).toBe('MISMATCH');
+      expect(disc.severity).toBe('MEDIUM');
+      expect(disc.valueShipment).toBe('IN');
+    }
+
+    // ISO-2 'IN' vs full name 'India' should match with no discrepancy
+    const matchingResult = compareShipmentDocuments({
+      documents: [
+        makeInvoiceDoc({ countryOfOrigin: field('India') }),
+        makePackingListDoc({ countryOfOrigin: field('IN') }),
+      ],
+      shipment: {
+        originCountry: 'India',
+      },
+    });
+    expect(matchingResult.find((d) => d.fieldName === 'countryOfOrigin')).toBeUndefined();
+  });
+
+  it('detects Invoice vs Packing List currency mismatch (HIGH) using normalized ISO-4217 codes', () => {
+    const invoice = makeInvoiceDoc({
+      currency: field('USD'),
+    });
+    const packingList = makePackingListDoc({
+      currency: field('EUR'),
+    });
+
+    const result = compareShipmentDocuments({
+      documents: [invoice, packingList],
+    });
+
+    const currencyDisc = result.find((d) => d.fieldName === 'currency');
+    expect(currencyDisc).toBeDefined();
+    expect(currencyDisc).toMatchObject({
+      fieldName: 'currency',
+      discrepancyType: 'MISMATCH',
+      severity: 'HIGH',
+      valueA: 'USD',
+      valueB: 'EUR',
+    });
+
+    // Normalized case/whitespace match should not flag a discrepancy
+    const matchingResult = compareShipmentDocuments({
+      documents: [
+        makeInvoiceDoc({ currency: field('usd') }),
+        makePackingListDoc({ currency: field(' USD ') }),
+      ],
+    });
+    expect(matchingResult.find((d) => d.fieldName === 'currency')).toBeUndefined();
+  });
 });

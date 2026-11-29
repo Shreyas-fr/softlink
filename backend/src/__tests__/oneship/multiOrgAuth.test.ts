@@ -38,6 +38,7 @@ interface MockState {
   issues: Array<any>;
   auditLogs: Array<any>;
   events: Array<any>;
+  notifications: Array<any>;
 }
 
 function createInitialState(): MockState {
@@ -83,7 +84,7 @@ function createInitialState(): MockState {
         approvedBy: null,
         approvedAt: null,
         createdAt: new Date('2026-11-29T01:00:00Z'),
-        attachment: { id: 'att-1', fileName: 'invoice.pdf', mimeType: 'application/pdf' },
+        attachment: { id: 'att-1', fileName: '../secret invoice.pdf', mimeType: 'application/pdf', storageKey: 'files/att-1' },
       },
     ],
     jobs: [
@@ -162,6 +163,41 @@ function createInitialState(): MockState {
         description: 'Shipment created',
         source: 'system',
         eventTime: new Date('2026-11-29T00:00:00Z'),
+      },
+    ],
+    notifications: [
+      {
+        id: 'notif-owner-1',
+        userId: 'user-owner',
+        orgId: ORG_OWNER,
+        title: 'Shipment SHP-MUM-HAM-001: ARRIVED_AT_PORT',
+        body: 'Simulated transporter system reported ARRIVED_AT_PORT',
+        category: 'shipment_update',
+        severity: 'info',
+        read: false,
+        createdAt: new Date('2026-11-29T02:00:00Z'),
+      },
+      {
+        id: 'notif-other-user',
+        userId: 'user-other',
+        orgId: ORG_OWNER,
+        title: 'Other user notification',
+        body: 'Should not leak to user-owner',
+        category: 'shipment_update',
+        severity: 'info',
+        read: false,
+        createdAt: new Date('2026-11-29T02:05:00Z'),
+      },
+      {
+        id: 'notif-other-org',
+        userId: 'user-owner',
+        orgId: ORG_OUTSIDER,
+        title: 'Other org notification',
+        body: 'Should not leak across org boundary',
+        category: 'shipment_update',
+        severity: 'info',
+        read: false,
+        createdAt: new Date('2026-11-29T02:10:00Z'),
       },
     ],
   };
@@ -447,6 +483,14 @@ function createMockPrisma(state: MockState): PrismaClient {
       },
     },
     issue: {
+      findFirst: async ({ where }: any) =>
+        state.issues.find((i) => {
+          if (where.id && i.id !== where.id) return false;
+          if (where.orgId && i.orgId !== where.orgId) return false;
+          if (where.sourceEntityType && i.sourceEntityType !== where.sourceEntityType) return false;
+          if (where.sourceEntityId && i.sourceEntityId !== where.sourceEntityId) return false;
+          return true;
+        }) ?? null,
       findMany: async ({ where }: any) =>
         state.issues.filter((i) => {
           if (where.orgId && i.orgId !== where.orgId) return false;
@@ -455,6 +499,12 @@ function createMockPrisma(state: MockState): PrismaClient {
           if (where.sourceEntityId && i.sourceEntityId !== where.sourceEntityId) return false;
           return true;
         }),
+      update: async ({ where, data }: any) => {
+        const idx = state.issues.findIndex((i) => i.id === where.id && (!where.orgId || i.orgId === where.orgId));
+        if (idx === -1) throw new Error('Issue not found');
+        state.issues[idx] = { ...state.issues[idx], ...data, updatedAt: new Date() };
+        return state.issues[idx];
+      },
       updateMany: async ({ where, data }: any) => {
         let count = 0;
         for (const i of state.issues) {
@@ -465,6 +515,17 @@ function createMockPrisma(state: MockState): PrismaClient {
         }
         return { count };
       },
+    },
+    notification: {
+      findMany: async ({ where, take }: any) =>
+        state.notifications
+          .filter((n) => {
+            if (where.userId && n.userId !== where.userId) return false;
+            if (where.orgId && n.orgId !== where.orgId) return false;
+            return true;
+          })
+          .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+          .slice(0, take ?? 30),
     },
     auditLog: {
       create: async ({ data }: any) => {
@@ -976,6 +1037,175 @@ describe('OneShip Multi-Org Authorization & Collaboration Security', () => {
         reviewStatus: 'DISMISSED',
         resolutionNotes: 'Weight variance accepted per customs broker tolerance',
       });
+    });
+
+    it('GET /documents/:docVersionId/download enforces shipment access, sanitizes headers, logs AuditLog, and returns 404 to outsider', async () => {
+      state.partners.push({
+        id: PARTNER_INVITE_ID,
+        orgId: ORG_OWNER,
+        shipmentId: SHIPMENT_ID,
+        partnerOrgId: ORG_VIEWER,
+        partnerRole: 'VIEWER',
+        status: 'ACCEPTED',
+      });
+
+      // Owner download succeeds with sanitized filename and security headers
+      const ownerRes = await server.inject({
+        method: 'GET',
+        url: `/api/v1/oneship/documents/${DOC_VERSION_ID}/download`,
+        headers: { 'x-test-org-id': ORG_OWNER, 'x-test-user-id': 'user-owner' },
+      });
+      expect(ownerRes.statusCode).toBe(200);
+      expect(ownerRes.headers['content-type']).toBe('application/pdf');
+      expect(ownerRes.headers['content-disposition']).toBe('attachment; filename="secret_invoice.pdf"');
+      expect(ownerRes.headers['x-content-type-options']).toBe('nosniff');
+      expect(ownerRes.headers['cache-control']).toBe('private, no-store');
+      expect(ownerRes.rawPayload.toString('utf8')).toBe('%PDF-1.4');
+
+      const downloadAudit = state.auditLogs.find((a) => a.action === 'document.downloaded');
+      expect(downloadAudit).toMatchObject({
+        orgId: ORG_OWNER,
+        entityType: 'document_version',
+        entityId: DOC_VERSION_ID,
+        action: 'document.downloaded',
+        userId: 'user-owner',
+      });
+
+      // Accepted partner (even VIEWER) can download
+      const viewerRes = await server.inject({
+        method: 'GET',
+        url: `/api/v1/oneship/documents/${DOC_VERSION_ID}/download`,
+        headers: { 'x-test-org-id': ORG_VIEWER, 'x-test-user-id': 'user-viewer' },
+      });
+      expect(viewerRes.statusCode).toBe(200);
+
+      // Outsider fails closed with 404
+      const outsiderRes = await server.inject({
+        method: 'GET',
+        url: `/api/v1/oneship/documents/${DOC_VERSION_ID}/download`,
+        headers: { 'x-test-org-id': ORG_OUTSIDER, 'x-test-user-id': 'user-outsider' },
+      });
+      expect(outsiderRes.statusCode).toBe(404);
+    });
+
+    it('DELETE /shipments/:shipmentId/partners/:partnerId is owner-only and immediately revokes partner access', async () => {
+      state.partners.push({
+        id: PARTNER_INVITE_ID,
+        orgId: ORG_OWNER,
+        shipmentId: SHIPMENT_ID,
+        partnerOrgId: ORG_FORWARDER,
+        partnerRole: 'FREIGHT_FORWARDER',
+        status: 'ACCEPTED',
+      });
+
+      // Partner cannot revoke itself or others (403)
+      const partnerAttempt = await server.inject({
+        method: 'DELETE',
+        url: `/api/v1/oneship/shipments/${SHIPMENT_ID}/partners/${PARTNER_INVITE_ID}`,
+        headers: { 'x-test-org-id': ORG_FORWARDER },
+      });
+      expect(partnerAttempt.statusCode).toBe(403);
+
+      // Partner can read shipment before revoke
+      const beforeRevoke = await server.inject({
+        method: 'GET',
+        url: `/api/v1/oneship/shipments/${SHIPMENT_ID}`,
+        headers: { 'x-test-org-id': ORG_FORWARDER },
+      });
+      expect(beforeRevoke.statusCode).toBe(200);
+
+      // Owner revokes partner
+      const revokeRes = await server.inject({
+        method: 'DELETE',
+        url: `/api/v1/oneship/shipments/${SHIPMENT_ID}/partners/${PARTNER_INVITE_ID}`,
+        headers: { 'x-test-org-id': ORG_OWNER, 'x-test-user-id': 'user-owner' },
+      });
+      expect(revokeRes.statusCode).toBe(200);
+      expect(revokeRes.json().data.status).toBe('REVOKED');
+
+      expect(state.auditLogs.find((a) => a.action === 'partner.revoked')).toBeDefined();
+      expect(state.events.find((e) => e.eventType === 'oneship.partner_revoked')).toBeDefined();
+
+      // Partner is immediately blocked (404) on subsequent shipment read
+      const afterRevoke = await server.inject({
+        method: 'GET',
+        url: `/api/v1/oneship/shipments/${SHIPMENT_ID}`,
+        headers: { 'x-test-org-id': ORG_FORWARDER },
+      });
+      expect(afterRevoke.statusCode).toBe(404);
+    });
+
+    it('PATCH /tasks/:taskId enforces resolve_discrepancy RBAC, updates Issue, and writes AuditLog & ShipmentEvent', async () => {
+      state.partners.push(
+        {
+          id: 'p-fwd',
+          orgId: ORG_OWNER,
+          shipmentId: SHIPMENT_ID,
+          partnerOrgId: ORG_FORWARDER,
+          partnerRole: 'FREIGHT_FORWARDER',
+          status: 'ACCEPTED',
+        },
+        {
+          id: 'p-viewer',
+          orgId: ORG_OWNER,
+          shipmentId: SHIPMENT_ID,
+          partnerOrgId: ORG_VIEWER,
+          partnerRole: 'VIEWER',
+          status: 'ACCEPTED',
+        },
+      );
+
+      // Outsider -> 404
+      const outsiderRes = await server.inject({
+        method: 'PATCH',
+        url: `/api/v1/oneship/tasks/${ISSUE_ID}`,
+        headers: { 'x-test-org-id': ORG_OUTSIDER },
+        payload: { status: 'resolved' },
+      });
+      expect(outsiderRes.statusCode).toBe(404);
+
+      // Viewer -> 403
+      const viewerRes = await server.inject({
+        method: 'PATCH',
+        url: `/api/v1/oneship/tasks/${ISSUE_ID}`,
+        headers: { 'x-test-org-id': ORG_VIEWER },
+        payload: { status: 'in_progress' },
+      });
+      expect(viewerRes.statusCode).toBe(403);
+
+      // Accepted Freight Forwarder -> 200, resolves task & populates resolvedAt/resolvedBy
+      const fwdRes = await server.inject({
+        method: 'PATCH',
+        url: `/api/v1/oneship/tasks/${ISSUE_ID}`,
+        headers: { 'x-test-org-id': ORG_FORWARDER, 'x-test-user-id': 'user-fwd' },
+        payload: {
+          status: 'resolved',
+          assigneeName: 'Demo Freight Forwarder',
+          resolution: 'Scale ticket verified and packing list re-issued',
+        },
+      });
+      expect(fwdRes.statusCode).toBe(200);
+      const updatedTask = fwdRes.json().data;
+      expect(updatedTask.status).toBe('resolved');
+      expect(updatedTask.assigneeName).toBe('Demo Freight Forwarder');
+      expect(updatedTask.resolution).toBe('Scale ticket verified and packing list re-issued');
+      expect(updatedTask.resolvedBy).toBe('user-fwd');
+      expect(updatedTask.resolvedAt).toBeTruthy();
+
+      expect(state.auditLogs.find((a) => a.action === 'task.updated')).toBeDefined();
+      expect(state.events.find((e) => e.eventType === 'oneship.task_updated')).toBeDefined();
+    });
+
+    it('GET /notifications returns only notifications scoped to caller userId and orgId', async () => {
+      const res = await server.inject({
+        method: 'GET',
+        url: '/api/v1/oneship/notifications',
+        headers: { 'x-test-org-id': ORG_OWNER, 'x-test-user-id': 'user-owner' },
+      });
+      expect(res.statusCode).toBe(200);
+      const notifications = res.json().data;
+      expect(notifications).toHaveLength(1);
+      expect(notifications[0].id).toBe('notif-owner-1');
     });
   });
 });

@@ -109,6 +109,7 @@ function buildShipmentContext(shipment: {
     destinationCity: asOptionalString(cf.destinationCity) ?? asOptionalString(shipment.destination?.city),
     destinationCountry: asOptionalString(cf.destinationCountry) ?? asOptionalString(shipment.destination?.country),
     destinationUnLocode: asOptionalString(cf.destinationUnLocode) ?? asOptionalString(destCf.unLocode),
+    originCountry: asOptionalString(cf.originCountry) ?? asOptionalString(shipment.origin?.country),
     quantity: asOptionalNumber(cf.quantity),
     currency: asOptionalString(cf.currency),
     declaredValue: asOptionalNumber(cf.declaredValue),

@@ -16,6 +16,18 @@ export const ALLOWED_WEBHOOK_EVENTS = [
 const ALLOWED_WEBHOOK_EVENT_SET = new Set<string>(ALLOWED_WEBHOOK_EVENTS);
 
 const SOURCE_LABEL = 'Simulated transporter system';
+const DEFAULT_WEBHOOK_REPLAY_WINDOW_HOURS = 72;
+
+export function getWebhookReplayWindowHours(): number {
+  const raw = process.env.ONESHIP_WEBHOOK_REPLAY_WINDOW_HOURS;
+  if (raw !== undefined && raw.trim() !== '') {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      return parsed;
+    }
+  }
+  return DEFAULT_WEBHOOK_REPLAY_WINDOW_HOURS;
+}
 
 function isValidIso8601Timestamp(value: string): boolean {
   if (!ISO_8601_DATETIME_REGEX.test(value)) {
@@ -159,6 +171,30 @@ export async function oneshipWebhookPublicRoutes(server: FastifyInstance): Promi
 
       const { external_shipment_id, event, timestamp, source } = parsed.data;
       const normalizedEvent = event.trim().toUpperCase();
+
+      // 2b. Replay-window guard (reject stale or far-future timestamps)
+      const eventTime = new Date(timestamp);
+      const windowHours = getWebhookReplayWindowHours();
+      if (windowHours > 0 && Math.abs(Date.now() - eventTime.getTime()) > windowHours * 3600_000) {
+        const errorMessage = 'Webhook timestamp outside allowed replay window';
+        await server.prisma.integrationEvent.create({
+          data: {
+            orgId: apiKey.orgId,
+            apiKeyId: apiKey.id,
+            source,
+            externalShipmentId: external_shipment_id,
+            eventType: normalizedEvent,
+            idempotencyKey: `err-${randomUUID()}`,
+            rawPayload: safeJsonPayload(rawBody),
+            normalizedPayload: {},
+            status: 'REJECTED_STALE_TIMESTAMP',
+            errorMessage,
+          },
+        });
+
+        reply.code(422);
+        return { data: null, error: errorMessage };
+      }
 
       // 3. Event normalization check
       if (!ALLOWED_WEBHOOK_EVENT_SET.has(normalizedEvent)) {

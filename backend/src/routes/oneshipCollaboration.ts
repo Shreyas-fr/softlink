@@ -8,6 +8,7 @@ import {
   type ShipmentAccessResult,
 } from '../services/docIntelligence/shipmentAccess.js';
 import { runShipmentComparison } from '../services/docIntelligence/DiscrepancyOrchestrator.js';
+import { assessShipmentReadiness } from '../services/docIntelligence/ReadinessEngine.js';
 
 export async function oneshipCollaborationRoutes(server: FastifyInstance) {
   // 1. GET /api/v1/oneship/shipments
@@ -1103,5 +1104,365 @@ export async function oneshipCollaborationRoutes(server: FastifyInstance) {
       },
       error: null,
     };
+  });
+
+  // 13. GET /api/v1/oneship/shipments/:shipmentId/readiness
+  server.get('/api/v1/oneship/shipments/:shipmentId/readiness', {
+    schema: {
+      description: 'Compute deterministic shipment readiness score, checks, and verification blockers.',
+      tags: ['OneShip Collaboration'],
+      params: {
+        type: 'object',
+        required: ['shipmentId'],
+        properties: {
+          shipmentId: { type: 'string', format: 'uuid' },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    const callerOrgId = req.orgId!;
+    const { shipmentId } = req.params as { shipmentId: string };
+
+    let access: ShipmentAccessResult;
+    try {
+      access = await assertShipmentAccess(server.prisma, {
+        shipmentId,
+        callerOrgId,
+        action: 'read',
+      });
+    } catch (err) {
+      if (err instanceof ShipmentAccessError) {
+        reply.code(err.statusCode);
+        return { data: null, error: err.message };
+      }
+      throw err;
+    }
+
+    const [documentVersions, discrepancies, tasks] = await Promise.all([
+      server.prisma.documentVersion.findMany({
+        where: { orgId: access.ownerOrgId, shipmentId, isLatest: true },
+        include: {
+          attachment: { select: { fileName: true } },
+          processingJobs: {
+            orderBy: { createdAt: 'desc' },
+            take: 1,
+            select: { status: true },
+          },
+          extractionResults: {
+            orderBy: { createdAt: 'desc' },
+            take: 1,
+            select: { id: true, verificationStatus: true },
+          },
+        },
+      }),
+      server.prisma.documentDiscrepancy.findMany({
+        where: { orgId: access.ownerOrgId, shipmentId },
+        select: {
+          id: true,
+          fieldName: true,
+          discrepancyType: true,
+          severity: true,
+          reviewStatus: true,
+          explanation: true,
+        },
+      }),
+      server.prisma.issue.findMany({
+        where: {
+          orgId: access.ownerOrgId,
+          sourceEntityType: 'shipment',
+          sourceEntityId: shipmentId,
+        },
+        select: {
+          id: true,
+          title: true,
+          status: true,
+          priority: true,
+          assigneeName: true,
+        },
+      }),
+    ]);
+
+    const readiness = assessShipmentReadiness({
+      documents: documentVersions.map((doc) => {
+        const latestJob = doc.processingJobs?.[0] ?? null;
+        const latestExtraction = doc.extractionResults?.[0] ?? null;
+        const extractionCompleted =
+          Boolean(latestExtraction) &&
+          (!latestJob || latestJob.status === 'COMPLETED' || latestJob.status === 'NEEDS_REVIEW');
+
+        return {
+          id: doc.id,
+          documentType: doc.documentType,
+          version: doc.version,
+          isLatest: doc.isLatest,
+          approvalStatus: doc.approvalStatus,
+          fileName: doc.attachment?.fileName ?? null,
+          extractionCompleted,
+          verificationStatus: latestExtraction?.verificationStatus ?? null,
+        };
+      }),
+      discrepancies,
+      tasks,
+    });
+
+    return { data: readiness, error: null };
+  });
+
+  // 14. DELETE /api/v1/oneship/shipments/:shipmentId/partners/:partnerId
+  server.delete('/api/v1/oneship/shipments/:shipmentId/partners/:partnerId', {
+    schema: {
+      description: 'Revoke a partner organization’s access to a shipment. Owner only.',
+      tags: ['OneShip Collaboration'],
+      params: {
+        type: 'object',
+        required: ['shipmentId', 'partnerId'],
+        properties: {
+          shipmentId: { type: 'string', format: 'uuid' },
+          partnerId: { type: 'string', format: 'uuid' },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    const callerOrgId = req.orgId!;
+    const actorId = req.user?.sub ?? null;
+    const { shipmentId, partnerId } = req.params as { shipmentId: string; partnerId: string };
+
+    let access: ShipmentAccessResult;
+    try {
+      access = await assertShipmentAccess(server.prisma, {
+        shipmentId,
+        callerOrgId,
+        action: 'invite_partner',
+      });
+    } catch (err) {
+      if (err instanceof ShipmentAccessError) {
+        reply.code(err.statusCode);
+        return { data: null, error: err.message };
+      }
+      throw err;
+    }
+
+    const existing = await server.prisma.shipmentPartner.findFirst({
+      where: { id: partnerId, shipmentId, orgId: access.ownerOrgId },
+    });
+
+    if (!existing) {
+      reply.code(404);
+      return { data: null, error: 'Shipment partner not found' };
+    }
+
+    const now = new Date();
+    const revoked = await server.prisma.$transaction(async (tx) => {
+      const updated = await tx.shipmentPartner.update({
+        where: { id: existing.id, orgId: access.ownerOrgId },
+        data: { status: 'REVOKED' },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          orgId: access.ownerOrgId,
+          entityType: 'shipment_partner',
+          entityId: existing.id,
+          action: 'partner.revoked',
+          description: `Revoked partner access for org ${existing.partnerOrgId} (${existing.partnerRole})`,
+          userId: actorId,
+          changes: {
+            shipmentId,
+            partnerOrgId: existing.partnerOrgId,
+            partnerRole: existing.partnerRole,
+            previousStatus: existing.status,
+            status: 'REVOKED',
+          } as Prisma.InputJsonValue,
+        },
+      });
+
+      await tx.shipmentEvent.create({
+        data: {
+          shipmentId,
+          eventType: 'oneship.partner_revoked',
+          description: `Revoked partner access (${existing.partnerRole})`,
+          source: 'user',
+          eventTime: now,
+          rawPayload: {
+            partnerId: existing.id,
+            partnerOrgId: existing.partnerOrgId,
+            partnerRole: existing.partnerRole,
+            revokedBy: actorId,
+          } as Prisma.InputJsonValue,
+        },
+      });
+
+      return updated;
+    });
+
+    return { data: revoked, error: null };
+  });
+
+  // 15. PATCH /api/v1/oneship/tasks/:taskId
+  server.patch('/api/v1/oneship/tasks/:taskId', {
+    schema: {
+      description: 'Update status, assigneeName, or resolution of a shipment correction task (Issue).',
+      tags: ['OneShip Collaboration'],
+      params: {
+        type: 'object',
+        required: ['taskId'],
+        properties: {
+          taskId: { type: 'string', format: 'uuid' },
+        },
+      },
+      body: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          status: { type: 'string', enum: ['open', 'in_progress', 'resolved', 'closed'] },
+          assigneeName: { type: 'string', maxLength: 200 },
+          resolution: { type: 'string', maxLength: 2000 },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    const callerOrgId = req.orgId!;
+    const actorId = req.user?.sub ?? null;
+    const { taskId } = req.params as { taskId: string };
+    const body = (req.body ?? {}) as {
+      status?: 'open' | 'in_progress' | 'resolved' | 'closed';
+      assigneeName?: string;
+      resolution?: string;
+    };
+
+    if (
+      body.status === undefined &&
+      body.assigneeName === undefined &&
+      body.resolution === undefined
+    ) {
+      reply.code(400);
+      return { data: null, error: 'At least one of status, assigneeName, or resolution must be provided' };
+    }
+
+    // tenancy-exempt: verifies shipment access and ownerOrgId match via assertShipmentAccess below
+    const issue = await server.prisma.issue.findFirst({
+      where: {
+        id: taskId,
+        sourceEntityType: 'shipment',
+      },
+    });
+
+    if (!issue || !issue.sourceEntityId) {
+      reply.code(404);
+      return { data: null, error: 'Task not found' };
+    }
+
+    let access: ShipmentAccessResult;
+    try {
+      access = await assertShipmentAccess(server.prisma, {
+        shipmentId: issue.sourceEntityId,
+        callerOrgId,
+        action: 'resolve_discrepancy',
+      });
+    } catch (err) {
+      if (err instanceof ShipmentAccessError) {
+        reply.code(err.statusCode);
+        return { data: null, error: err.message };
+      }
+      throw err;
+    }
+
+    if (issue.orgId !== access.ownerOrgId) {
+      reply.code(404);
+      return { data: null, error: 'Task not found' };
+    }
+
+    const now = new Date();
+    const updateData: Prisma.IssueUpdateInput = {};
+    if (body.status !== undefined) {
+      updateData.status = body.status;
+      if (body.status === 'resolved' || body.status === 'closed') {
+        updateData.resolvedAt = now;
+        updateData.resolvedBy = actorId;
+      } else {
+        updateData.resolvedAt = null;
+        updateData.resolvedBy = null;
+      }
+    }
+    if (body.assigneeName !== undefined) {
+      updateData.assigneeName = body.assigneeName.trim() || null;
+    }
+    if (body.resolution !== undefined) {
+      updateData.resolution = body.resolution.trim() || null;
+    }
+
+    const updated = await server.prisma.$transaction(async (tx) => {
+      const saved = await tx.issue.update({
+        where: { id: issue.id, orgId: access.ownerOrgId },
+        data: updateData,
+      });
+
+      await tx.auditLog.create({
+        data: {
+          orgId: access.ownerOrgId,
+          entityType: 'issue',
+          entityId: issue.id,
+          action: 'task.updated',
+          description: `Updated task "${issue.title}"${body.status ? ` (status: ${body.status})` : ''}`,
+          userId: actorId,
+          changes: {
+            shipmentId: issue.sourceEntityId,
+            previousStatus: issue.status,
+            status: body.status ?? issue.status,
+            assigneeName: body.assigneeName !== undefined ? (body.assigneeName.trim() || null) : issue.assigneeName,
+            resolution: body.resolution !== undefined ? (body.resolution.trim() || null) : issue.resolution,
+            updatedByOrgId: callerOrgId,
+          } as Prisma.InputJsonValue,
+        },
+      });
+
+      await tx.shipmentEvent.create({
+        data: {
+          shipmentId: issue.sourceEntityId!,
+          eventType: 'oneship.task_updated',
+          description: `Task "${issue.title}" updated${body.status ? ` to ${body.status}` : ''}`,
+          source: 'user',
+          eventTime: now,
+          rawPayload: {
+            taskId: issue.id,
+            status: body.status ?? issue.status,
+            assigneeName: body.assigneeName !== undefined ? (body.assigneeName.trim() || null) : issue.assigneeName,
+            resolution: body.resolution !== undefined ? (body.resolution.trim() || null) : issue.resolution,
+            updatedBy: actorId,
+            updatedByOrgId: callerOrgId,
+          } as Prisma.InputJsonValue,
+        },
+      });
+
+      return saved;
+    });
+
+    return { data: updated, error: null };
+  });
+
+  // 16. GET /api/v1/oneship/notifications
+  server.get('/api/v1/oneship/notifications', {
+    schema: {
+      description: 'List latest 30 notifications for the authenticated user in the caller organization.',
+      tags: ['OneShip Collaboration'],
+    },
+  }, async (req) => {
+    const callerOrgId = req.orgId!;
+    const userId = req.user?.sub;
+
+    if (!userId) {
+      return { data: [], error: null };
+    }
+
+    const notifications = await server.prisma.notification.findMany({
+      where: {
+        userId,
+        orgId: callerOrgId,
+      },
+      orderBy: { createdAt: 'desc' },
+      take: 30,
+    });
+
+    return { data: notifications, error: null };
   });
 }

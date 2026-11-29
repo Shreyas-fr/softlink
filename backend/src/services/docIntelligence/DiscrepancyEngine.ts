@@ -34,6 +34,7 @@ export interface ShipmentContext {
   destinationCity?: string | null;
   destinationCountry?: string | null;
   destinationUnLocode?: string | null;
+  originCountry?: string | null;
   quantity?: number | null;
   currency?: string | null;
   declaredValue?: number | null;
@@ -132,6 +133,8 @@ const FIELD_ALIASES: Record<string, readonly string[]> = {
   consignee: ['consignee', 'buyer', 'importer'],
   destination: ['destination', 'portOfDischarge', 'destinationPort', 'deliveryLocation'],
   quantity: ['quantity', 'totalQuantity', 'totalPackages', 'packageCount', 'units'],
+  unit: ['unit', 'quantityUnit', 'unitOfMeasure', 'uom', 'packageType'],
+  countryOfOrigin: ['countryOfOrigin', 'originCountry', 'origin'],
   grossWeight: ['grossWeight', 'totalGrossWeight', 'grossWeightKg'],
   netWeight: ['netWeight', 'totalNetWeight', 'netWeightKg'],
   cargoDescription: ['cargoDescription', 'goodsDescription', 'description', 'commodityDescription'],
@@ -329,6 +332,74 @@ function getCountryVariants(rawCountry: string): string[] {
   }
 
   return Array.from(variants);
+}
+
+const UNIT_CANONICAL_MAP: Record<string, string> = {
+  units: 'units',
+  unit: 'units',
+  pcs: 'units',
+  pc: 'units',
+  pieces: 'units',
+  piece: 'units',
+  ea: 'units',
+  each: 'units',
+  cartons: 'cartons',
+  carton: 'cartons',
+  ctn: 'cartons',
+  ctns: 'cartons',
+  boxes: 'cartons',
+  box: 'cartons',
+  pallets: 'pallets',
+  pallet: 'pallets',
+  plt: 'pallets',
+  plts: 'pallets',
+  crates: 'crates',
+  crate: 'crates',
+  kg: 'kg',
+  kgs: 'kg',
+  kilogram: 'kg',
+  kilograms: 'kg',
+};
+
+export function normalizeUnit(raw: string): string {
+  const cleaned = raw.trim().toLowerCase().replace(/[^a-z0-9]/g, '');
+  if (!cleaned) return '';
+  return UNIT_CANONICAL_MAP[cleaned] ?? cleaned;
+}
+
+const CURRENCY_SYMBOL_MAP: Record<string, string> = {
+  $: 'USD',
+  'us$': 'USD',
+  '€': 'EUR',
+  '£': 'GBP',
+  '₹': 'INR',
+  '¥': 'JPY',
+};
+
+export function normalizeCurrency(raw: string): string {
+  const trimmed = raw.trim();
+  const lower = trimmed.toLowerCase();
+  if (CURRENCY_SYMBOL_MAP[lower]) {
+    return CURRENCY_SYMBOL_MAP[lower];
+  }
+  const lettersOnly = trimmed.toUpperCase().replace(/[^A-Z]/g, '');
+  return lettersOnly || trimmed.toUpperCase();
+}
+
+function countriesMatch(countryA: string, countryB: string): boolean {
+  const variantsA = getCountryVariants(countryA);
+  const variantsB = getCountryVariants(countryB);
+  if (variantsA.length === 0 || variantsB.length === 0) return false;
+  const setB = new Set(variantsB);
+  if (variantsA.some((v) => setB.has(v))) {
+    return true;
+  }
+  const normA = normalizeLocationText(countryA);
+  const normB = normalizeLocationText(countryB);
+  return (
+    variantsB.some((v) => containsWordSequence(normA, v)) ||
+    variantsA.some((v) => containsWordSequence(normB, v))
+  );
 }
 
 interface ShipmentDestinationTarget {
@@ -534,7 +605,7 @@ export function compareShipmentDocuments(
   if (invoice && packingList) {
     const pairDocIds = [invoice.documentVersionId, packingList.documentVersionId];
 
-    // quantity: exact numeric match -> HIGH
+    // quantity: exact numeric match -> HIGH; when quantities match numerically, compare unit -> MEDIUM
     {
       const fA = getField(invoice.fields, 'quantity');
       const fB = getField(packingList.fields, 'quantity');
@@ -557,6 +628,63 @@ export function compareShipmentDocuments(
               'Reconcile unit/package counts between the Commercial Invoice and Packing List before customs filing.',
           }),
         );
+      } else if (numA !== null && numB !== null && numA === numB) {
+        const uA = getField(invoice.fields, 'unit');
+        const uB = getField(packingList.fields, 'unit');
+        const valA = stringifyValue(uA?.value);
+        const valB = stringifyValue(uB?.value);
+        if (valA !== null && valB !== null) {
+          const normA = normalizeUnit(valA);
+          const normB = normalizeUnit(valB);
+          if (normA && normB && normA !== normB) {
+            pushCandidate(
+              makeCandidate({
+                documentIds: pairDocIds,
+                fieldName: 'unit',
+                discrepancyType: 'MISMATCH',
+                valueA: valA,
+                valueB: valB,
+                valueShipment: null,
+                severity: 'MEDIUM',
+                explanation:
+                  `Unit of measure mismatch for matching quantity (${numA}): Commercial Invoice ("${valA}"${formatSnippetSuffix(uA)}) ` +
+                  `vs Packing List ("${valB}"${formatSnippetSuffix(uB)}).`,
+                recommendedAction:
+                  'Align packaging/quantity units (e.g., units vs cartons/pallets) between the Commercial Invoice and Packing List.',
+              }),
+            );
+          }
+        }
+      }
+    }
+
+    // currency: normalized ISO-4217 match when both documents specify currency -> HIGH
+    {
+      const fA = getField(invoice.fields, 'currency');
+      const fB = getField(packingList.fields, 'currency');
+      const valA = stringifyValue(fA?.value);
+      const valB = stringifyValue(fB?.value);
+      if (valA !== null && valB !== null) {
+        const normA = normalizeCurrency(valA);
+        const normB = normalizeCurrency(valB);
+        if (normA !== normB) {
+          pushCandidate(
+            makeCandidate({
+              documentIds: pairDocIds,
+              fieldName: 'currency',
+              discrepancyType: 'MISMATCH',
+              valueA: valA,
+              valueB: valB,
+              valueShipment: null,
+              severity: 'HIGH',
+              explanation:
+                `Currency mismatch between Commercial Invoice ("${valA}"${formatSnippetSuffix(fA)}) ` +
+                `and Packing List ("${valB}"${formatSnippetSuffix(fB)}).`,
+              recommendedAction:
+                'Ensure the ISO-4217 currency code matches across the Commercial Invoice and Packing List.',
+            }),
+          );
+        }
       }
     }
 
@@ -813,6 +941,29 @@ export function compareShipmentDocuments(
         }
       }
     }
+
+    // countryOfOrigin vs shipment.originCountry -> MEDIUM
+    if (!isMissingValue(shipment.originCountry)) {
+      const fA = getField(invoice.fields, 'countryOfOrigin');
+      const valA = stringifyValue(fA?.value);
+      const valS = stringifyValue(shipment.originCountry)!;
+      if (valA !== null && !countriesMatch(valA, valS)) {
+        pushCandidate(
+          makeCandidate({
+            documentIds: docIds,
+            fieldName: 'countryOfOrigin',
+            discrepancyType: 'MISMATCH',
+            valueA: valA,
+            valueB: null,
+            valueShipment: valS,
+            severity: 'MEDIUM',
+            explanation:
+              `Commercial Invoice countryOfOrigin ("${valA}"${formatSnippetSuffix(fA)}) conflicts with Shipment origin country ("${valS}").`,
+            recommendedAction: 'Confirm country of origin on the Commercial Invoice against the Shipment origin location.',
+          }),
+        );
+      }
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -868,6 +1019,29 @@ export function compareShipmentDocuments(
             }),
           );
         }
+      }
+    }
+
+    // countryOfOrigin vs shipment.originCountry -> MEDIUM
+    if (!isMissingValue(shipment.originCountry)) {
+      const fA = getField(packingList.fields, 'countryOfOrigin');
+      const valA = stringifyValue(fA?.value);
+      const valS = stringifyValue(shipment.originCountry)!;
+      if (valA !== null && !countriesMatch(valA, valS)) {
+        pushCandidate(
+          makeCandidate({
+            documentIds: docIds,
+            fieldName: 'countryOfOrigin',
+            discrepancyType: 'MISMATCH',
+            valueA: valA,
+            valueB: null,
+            valueShipment: valS,
+            severity: 'MEDIUM',
+            explanation:
+              `Packing List countryOfOrigin ("${valA}"${formatSnippetSuffix(fA)}) conflicts with Shipment origin country ("${valS}").`,
+            recommendedAction: 'Confirm country of origin on the Packing List against the Shipment origin location.',
+          }),
+        );
       }
     }
   }

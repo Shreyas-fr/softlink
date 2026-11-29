@@ -597,4 +597,97 @@ export async function oneshipDocumentRoutes(server: FastifyInstance) {
 
     return { data: updatedVersion, error: null };
   });
+
+  // GET /api/v1/oneship/documents/:docVersionId/download
+  server.get('/api/v1/oneship/documents/:docVersionId/download', {
+    schema: {
+      description: 'Securely download the binary attachment for a OneShip document version.',
+      tags: ['OneShip Documents'],
+      params: {
+        type: 'object',
+        required: ['docVersionId'],
+        properties: {
+          docVersionId: { type: 'string', format: 'uuid' },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    const callerOrgId = req.orgId!;
+    const actorId = req.user?.sub ?? null;
+    const { docVersionId } = req.params as { docVersionId: string };
+
+    const docVersion = await server.prisma.documentVersion.findFirst({
+      where: {
+        id: docVersionId,
+        OR: [
+          { orgId: callerOrgId },
+          { shipment: { partners: { some: { partnerOrgId: callerOrgId, status: 'ACCEPTED' } } } },
+        ],
+      },
+      include: {
+        attachment: true,
+      },
+    });
+
+    if (!docVersion || !docVersion.attachment) {
+      reply.code(404);
+      return { data: null, error: 'Document version not found' };
+    }
+
+    let access: ShipmentAccessResult;
+    try {
+      access = await assertShipmentAccess(server.prisma, {
+        shipmentId: docVersion.shipmentId,
+        callerOrgId,
+        action: 'read',
+      });
+    } catch (err) {
+      if (err instanceof ShipmentAccessError) {
+        reply.code(err.statusCode);
+        return { data: null, error: err.message };
+      }
+      throw err;
+    }
+
+    let fileBuffer: Buffer;
+    try {
+      fileBuffer = await storageProvider.retrieve(docVersion.attachment.storageKey);
+    } catch (err: any) {
+      server.log.error(
+        { docVersionId, storageKey: docVersion.attachment.storageKey, err: err?.message },
+        'Failed to retrieve document attachment from binary storage',
+      );
+      reply.code(404);
+      return { data: null, error: 'Document file not found in storage' };
+    }
+
+    const safeFileName = sanitizeFileName(docVersion.attachment.fileName);
+    const contentType = docVersion.attachment.mimeType || 'application/octet-stream';
+
+    await server.prisma.auditLog.create({
+      data: {
+        orgId: access.ownerOrgId,
+        entityType: 'document_version',
+        entityId: docVersionId,
+        action: 'document.downloaded',
+        description: `Downloaded ${docVersion.documentType} v${docVersion.version} (${safeFileName})`,
+        userId: actorId,
+        changes: {
+          shipmentId: docVersion.shipmentId,
+          documentType: docVersion.documentType,
+          version: docVersion.version,
+          fileName: safeFileName,
+          downloadedByOrgId: callerOrgId,
+        } as Prisma.InputJsonValue,
+      },
+    });
+
+    reply
+      .header('Content-Disposition', `attachment; filename="${safeFileName}"`)
+      .header('Content-Type', contentType)
+      .header('X-Content-Type-Options', 'nosniff')
+      .header('Cache-Control', 'private, no-store');
+
+    return reply.send(fileBuffer);
+  });
 }
