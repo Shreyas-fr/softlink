@@ -78,7 +78,7 @@ export const PATH_RULES: readonly PathRule[] = [
   { pattern: /^services\/palletization\//, module: 'tms', note: 'palletising an order for shipping' },
   { pattern: /^(routes|commands|services|events\/handlers)\/.*agent/i, module: 'tms', note: 'the triage agent is TMS AI work; the triage centre it writes into is core' },
   { pattern: /^(routes|services|repositories|workers)\/.*document/i, module: 'tms', note: 'document generation exists to produce BOLs, labels and customs paperwork; generic attachments stay core' },
-  { pattern: /^services\/docIntelligence\//, module: 'tms', note: 'OneShip AI document intelligence client and logistics extraction schemas' },
+  { pattern: /^services\/docIntelligence\//, module: 'tms', note: 'OneShip AI document intelligence client, logistics extraction schemas, discrepancy engine and orchestrator' },
   { pattern: /^routes\/oneship/i, module: 'tms', note: 'OneShip shipment collaboration and document intelligence endpoints' },
   { pattern: /^commands\/queries\//, module: 'finance', note: 'billing queries raised against an invoice' },
   { pattern: /(?:^|\/)rma[\/.]|Rma[A-Z.]/, module: 'tms', note: 'an RMA is a customer returns authorisation raised over EDI 180 or the portal' },

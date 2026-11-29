@@ -12,6 +12,7 @@ import type { QueueMessage } from '../queue/IQueueAdapter.js';
 import type { DocumentProcessingQueuePayload } from '../queue/events.js';
 import type { IBinaryStorageProvider } from '../storage/IBinaryStorageProvider.js';
 import { DocQaClient, DocQaError } from '../services/docIntelligence/DocQaClient.js';
+import { runShipmentComparison } from '../services/docIntelligence/DiscrepancyOrchestrator.js';
 
 export function createDocumentProcessingWorker(
   prisma: PrismaClient,
@@ -141,7 +142,45 @@ export function createDocumentProcessingWorker(
             completedAt: new Date(),
           },
         });
+
+        await tx.shipmentEvent.create({
+          data: {
+            shipmentId: job.shipmentId,
+            eventType: 'oneship.document_extracted',
+            description: `Extracted ${extraction.documentType} (${attachment.fileName}) with status ${extraction.status}`,
+            source: 'system',
+            eventTime: new Date(),
+            rawPayload: {
+              jobId: job.id,
+              documentVersionId: job.documentVersionId,
+              documentType: extraction.documentType,
+              status: extraction.status,
+              model: extraction.model ?? null,
+              warningCount: extraction.warnings.length,
+            } as Prisma.InputJsonValue,
+          },
+        });
       });
+
+      if (extraction.status === 'COMPLETED' || extraction.status === 'NEEDS_REVIEW') {
+        try {
+          const comparison = await runShipmentComparison(prisma, {
+            orgId,
+            shipmentId: job.shipmentId,
+            triggeredBy: job.documentVersion.uploadedBy ?? null,
+            triggeredByOrgId: job.documentVersion.uploadedByOrgId ?? null,
+          });
+          console.log(
+            `[DocumentProcessingWorker] Comparison finished for shipmentId=${job.shipmentId}: ` +
+            `created=${comparison.created.length} existing=${comparison.existingCount} totalOpen=${comparison.totalOpen}`,
+          );
+        } catch (compareErr: any) {
+          console.error(
+            `[DocumentProcessingWorker] Discrepancy comparison failed for shipmentId=${job.shipmentId} ` +
+            `(extraction jobId=${job.id} remains ${extraction.status}): ${compareErr?.message || compareErr}`,
+          );
+        }
+      }
 
       console.log(
         `[DocumentProcessingWorker] Finished jobId=${job.id} status=${extraction.status} ` +
