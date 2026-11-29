@@ -10,6 +10,7 @@ import {
   Loader2,
   RefreshCw,
 } from 'lucide-react';
+import { toast } from 'sonner';
 
 import { API_URL } from '../../api';
 import { Badge } from '@/components/ui/badge';
@@ -33,6 +34,8 @@ import {
 interface OneShipTasksTimelineTabProps {
   shipmentId: string;
   refreshKey?: number;
+  canResolve?: boolean;
+  onTaskUpdated?: () => void;
 }
 
 function taskStatusVariant(status?: string | null): BadgeTone {
@@ -73,11 +76,14 @@ function isSimulatedTransporterEvent(ev: OneShipTimelineEvent): boolean {
 export function OneShipTasksTimelineTab({
   shipmentId,
   refreshKey = 0,
+  canResolve = false,
+  onTaskUpdated,
 }: OneShipTasksTimelineTabProps) {
   const [tasks, setTasks] = useState<OneShipCorrectionTask[]>([]);
   const [events, setEvents] = useState<OneShipTimelineEvent[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [resolvingTaskId, setResolvingTaskId] = useState<string | null>(null);
 
   const loadData = useCallback(
     async (showSpinner = false) => {
@@ -114,6 +120,31 @@ export function OneShipTasksTimelineTab({
   useEffect(() => {
     loadData(true);
   }, [loadData, refreshKey]);
+
+  const handleMarkResolved = async (taskId: string) => {
+    setResolvingTaskId(taskId);
+    try {
+      const res = await fetch(`${API_URL}/api/v1/oneship/tasks/${taskId}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          status: 'resolved',
+          resolution: 'Marked resolved in OneShip Hub',
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || json.error) {
+        throw new Error(json.error || 'Failed to resolve task');
+      }
+      toast.success('Task marked resolved');
+      await loadData(false);
+      onTaskUpdated?.();
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to resolve task');
+    } finally {
+      setResolvingTaskId(null);
+    }
+  };
 
   return (
     <div className="space-y-4">
@@ -164,43 +195,70 @@ export function OneShipTasksTimelineTab({
                         <TableHead className="w-[110px]">Priority</TableHead>
                         <TableHead className="w-[150px]">Assignee</TableHead>
                         <TableHead>Resolution Notes</TableHead>
+                        {canResolve && <TableHead className="w-[140px] text-right">Action</TableHead>}
                       </TableRow>
                     </TableHeader>
                     <TableBody>
-                      {tasks.map((task) => (
-                        <TableRow key={task.id}>
-                          <TableCell>
-                            <Link
-                              to={`/issues/${task.id}`}
-                              className="inline-flex items-center gap-1 font-medium text-primary hover:underline"
-                            >
-                              {task.title}
-                              <ExternalLink className="h-3 w-3 shrink-0" />
-                            </Link>
-                            {task.createdAt && (
-                              <div className="text-xs text-muted-foreground">
-                                Created {formatTimestamp(task.createdAt)}
-                              </div>
+                      {tasks.map((task) => {
+                        const statusLower = task.status?.toLowerCase();
+                        const canMarkResolved =
+                          canResolve && (statusLower === 'open' || statusLower === 'in_progress');
+                        return (
+                          <TableRow key={task.id}>
+                            <TableCell>
+                              <Link
+                                to={`/issues/${task.id}`}
+                                className="inline-flex items-center gap-1 font-medium text-primary hover:underline"
+                              >
+                                {task.title}
+                                <ExternalLink className="h-3 w-3 shrink-0" />
+                              </Link>
+                              {task.createdAt && (
+                                <div className="text-xs text-muted-foreground">
+                                  Created {formatTimestamp(task.createdAt)}
+                                </div>
+                              )}
+                            </TableCell>
+                            <TableCell>
+                              <Badge variant={taskStatusVariant(task.status)}>
+                                {task.status.replace(/_/g, ' ')}
+                              </Badge>
+                            </TableCell>
+                            <TableCell>
+                              <Badge variant={taskPriorityVariant(task.priority)}>
+                                {task.priority}
+                              </Badge>
+                            </TableCell>
+                            <TableCell className="text-sm">
+                              {task.assigneeName || <span className="text-muted-foreground">Unassigned</span>}
+                            </TableCell>
+                            <TableCell className="max-w-xs text-xs text-muted-foreground">
+                              {task.resolution || '—'}
+                            </TableCell>
+                            {canResolve && (
+                              <TableCell className="text-right">
+                                {canMarkResolved ? (
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    disabled={resolvingTaskId === task.id}
+                                    onClick={() => handleMarkResolved(task.id)}
+                                  >
+                                    {resolvingTaskId === task.id ? (
+                                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                    ) : (
+                                      <CheckCircle2 className="h-3.5 w-3.5 text-success" />
+                                    )}
+                                    Mark Resolved
+                                  </Button>
+                                ) : (
+                                  <span className="text-xs text-muted-foreground">—</span>
+                                )}
+                              </TableCell>
                             )}
-                          </TableCell>
-                          <TableCell>
-                            <Badge variant={taskStatusVariant(task.status)}>
-                              {task.status.replace(/_/g, ' ')}
-                            </Badge>
-                          </TableCell>
-                          <TableCell>
-                            <Badge variant={taskPriorityVariant(task.priority)}>
-                              {task.priority}
-                            </Badge>
-                          </TableCell>
-                          <TableCell className="text-sm">
-                            {task.assigneeName || <span className="text-muted-foreground">Unassigned</span>}
-                          </TableCell>
-                          <TableCell className="max-w-xs text-xs text-muted-foreground">
-                            {task.resolution || '—'}
-                          </TableCell>
-                        </TableRow>
-                      ))}
+                          </TableRow>
+                        );
+                      })}
                     </TableBody>
                   </Table>
                 </div>

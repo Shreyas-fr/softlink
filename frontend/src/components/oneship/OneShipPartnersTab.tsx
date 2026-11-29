@@ -6,6 +6,7 @@ import {
   Handshake,
   Loader2,
   Mail,
+  UserMinus,
   UserPlus,
 } from 'lucide-react';
 import { toast } from 'sonner';
@@ -46,6 +47,7 @@ interface OneShipPartnersTabProps {
   ownerOrgName?: string | null;
   partners: OneShipPartner[];
   onPartnerInvited?: () => void;
+  onPartnerRevoked?: () => void;
 }
 
 interface DemoPartnerPreset {
@@ -97,12 +99,14 @@ export function OneShipPartnersTab({
   ownerOrgName,
   partners,
   onPartnerInvited,
+  onPartnerRevoked,
 }: OneShipPartnersTabProps) {
   const [selectedPreset, setSelectedPreset] = useState<string>(CUSTOM_ORG_PRESET);
   const [partnerOrgId, setPartnerOrgId] = useState('');
   const [partnerRole, setPartnerRole] = useState<OneShipPartnerRole>('FREIGHT_FORWARDER');
   const [invitedEmail, setInvitedEmail] = useState('');
   const [submitting, setSubmitting] = useState(false);
+  const [revokingId, setRevokingId] = useState<string | null>(null);
 
   const partnerStatusByOrgId = new Map(partners.map((p) => [p.partnerOrgId, p.status]));
 
@@ -160,6 +164,32 @@ export function OneShipPartnersTab({
       toast.error(err?.message || 'Failed to invite partner');
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleRevoke = async (partner: OneShipPartner) => {
+    setRevokingId(partner.id);
+    try {
+      const res = await fetch(
+        `${API_URL}/api/v1/oneship/shipments/${shipmentId}/partners/${partner.id}`,
+        { method: 'DELETE' },
+      );
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || json.error) {
+        throw new Error(json.error || 'Failed to revoke partner access');
+      }
+      toast.success(
+        `Revoked access for ${partner.partnerOrgName || partner.partnerOrgId}`,
+      );
+      if (onPartnerRevoked) {
+        onPartnerRevoked();
+      } else {
+        onPartnerInvited?.();
+      }
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to revoke partner access');
+    } finally {
+      setRevokingId(null);
     }
   };
 
@@ -299,52 +329,80 @@ export function OneShipPartnersTab({
                     <TableHead>Status</TableHead>
                     <TableHead>Contact Email</TableHead>
                     <TableHead>Invited / Accepted</TableHead>
+                    {isOwner && <TableHead className="w-[110px] text-right">Actions</TableHead>}
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {partners.map((p) => (
-                    <TableRow key={p.id}>
-                      <TableCell>
-                        <div className="font-medium text-foreground">
-                          {p.partnerOrgName || 'Partner Organization'}
-                        </div>
-                        <div className="font-mono text-xs text-muted-foreground">
-                          {p.partnerOrgId}
-                        </div>
-                      </TableCell>
-                      <TableCell>
-                        <Badge variant="outline">{formatPartnerRole(p.partnerRole)}</Badge>
-                      </TableCell>
-                      <TableCell>
-                        <Badge variant={partnerStatusVariant(p.status)} className="gap-1">
-                          {p.status === 'ACCEPTED' ? (
-                            <CheckCircle2 className="h-3 w-3" />
-                          ) : (
-                            <Clock className="h-3 w-3" />
-                          )}
-                          {p.status}
-                        </Badge>
-                      </TableCell>
-                      <TableCell className="text-xs text-muted-foreground">
-                        {p.invitedEmail ? (
-                          <span className="inline-flex items-center gap-1">
-                            <Mail className="h-3 w-3" />
-                            {p.invitedEmail}
-                          </span>
-                        ) : (
-                          '—'
-                        )}
-                      </TableCell>
-                      <TableCell className="text-xs text-muted-foreground">
-                        <div>Invited: {formatTimestamp(p.createdAt)}</div>
-                        {p.acceptedAt && (
-                          <div className="text-success">
-                            Accepted: {formatTimestamp(p.acceptedAt)}
+                  {partners.map((p) => {
+                    const statusUpper = p.status?.toUpperCase();
+                    const canRevoke =
+                      isOwner && (statusUpper === 'INVITED' || statusUpper === 'ACCEPTED');
+                    return (
+                      <TableRow key={p.id}>
+                        <TableCell>
+                          <div className="font-medium text-foreground">
+                            {p.partnerOrgName || 'Partner Organization'}
                           </div>
+                          <div className="font-mono text-xs text-muted-foreground">
+                            {p.partnerOrgId}
+                          </div>
+                        </TableCell>
+                        <TableCell>
+                          <Badge variant="outline">{formatPartnerRole(p.partnerRole)}</Badge>
+                        </TableCell>
+                        <TableCell>
+                          <Badge variant={partnerStatusVariant(p.status)} className="gap-1">
+                            {p.status === 'ACCEPTED' ? (
+                              <CheckCircle2 className="h-3 w-3" />
+                            ) : (
+                              <Clock className="h-3 w-3" />
+                            )}
+                            {p.status}
+                          </Badge>
+                        </TableCell>
+                        <TableCell className="text-xs text-muted-foreground">
+                          {p.invitedEmail ? (
+                            <span className="inline-flex items-center gap-1">
+                              <Mail className="h-3 w-3" />
+                              {p.invitedEmail}
+                            </span>
+                          ) : (
+                            '—'
+                          )}
+                        </TableCell>
+                        <TableCell className="text-xs text-muted-foreground">
+                          <div>Invited: {formatTimestamp(p.createdAt)}</div>
+                          {p.acceptedAt && (
+                            <div className="text-success">
+                              Accepted: {formatTimestamp(p.acceptedAt)}
+                            </div>
+                          )}
+                        </TableCell>
+                        {isOwner && (
+                          <TableCell className="text-right">
+                            {canRevoke ? (
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                className="text-destructive hover:text-destructive"
+                                disabled={revokingId === p.id}
+                                onClick={() => handleRevoke(p)}
+                              >
+                                {revokingId === p.id ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                ) : (
+                                  <UserMinus className="h-3.5 w-3.5" />
+                                )}
+                                Revoke
+                              </Button>
+                            ) : (
+                              <span className="text-xs text-muted-foreground">—</span>
+                            )}
+                          </TableCell>
                         )}
-                      </TableCell>
-                    </TableRow>
-                  ))}
+                      </TableRow>
+                    );
+                  })}
                 </TableBody>
               </Table>
             </div>

@@ -5,6 +5,7 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  Download,
   FileText,
   Loader2,
   RefreshCw,
@@ -110,8 +111,9 @@ export function OneShipDocumentsTab({
   // Expanded extraction views (default: expand latest versions)
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
 
-  // Verification busy state
+  // Verification & download busy state
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
+  const [downloadingId, setDownloadingId] = useState<string | null>(null);
 
   // Live 1-second clock for active job elapsed timers
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
@@ -314,6 +316,31 @@ export function OneShipDocumentsTab({
       toast.error(err?.message || 'Verification failed');
     } finally {
       setVerifyingId(null);
+    }
+  };
+
+  const handleDownloadDocument = async (doc: OneShipDocumentVersion) => {
+    setDownloadingId(doc.id);
+    try {
+      const res = await fetch(`${API_URL}/api/v1/oneship/documents/${doc.id}/download`);
+      if (!res.ok) {
+        const errJson = await res.json().catch(() => null);
+        throw new Error(errJson?.error || 'Failed to download document');
+      }
+      const blob = await res.blob();
+      const fileName = doc.attachment?.fileName || `${doc.documentType.toLowerCase()}-v${doc.version}`;
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = fileName;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to download document');
+    } finally {
+      setDownloadingId(null);
     }
   };
 
@@ -578,6 +605,19 @@ export function OneShipDocumentsTab({
                               Reject
                             </Button>
                           )}
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={downloadingId === doc.id}
+                            onClick={() => handleDownloadDocument(doc)}
+                          >
+                            {downloadingId === doc.id ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Download className="h-3.5 w-3.5" />
+                            )}
+                            Download
+                          </Button>
                           <Button
                             size="sm"
                             variant="ghost"

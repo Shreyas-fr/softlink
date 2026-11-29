@@ -20,6 +20,7 @@ import { OneShipDocumentsTab } from './OneShipDocumentsTab';
 import { OneShipDiscrepanciesTab } from './OneShipDiscrepanciesTab';
 import { OneShipTasksTimelineTab } from './OneShipTasksTimelineTab';
 import { OneShipPartnersTab } from './OneShipPartnersTab';
+import { OneShipReadinessCard } from './OneShipReadinessCard';
 import { OneShipShipmentSummary, formatPartnerRole } from './types';
 
 interface OneShipShipmentPanelProps {
@@ -177,6 +178,8 @@ export function OneShipShipmentPanel({ shipmentId }: OneShipShipmentPanelProps) 
         </div>
       </div>
 
+      <OneShipReadinessCard shipmentId={shipmentId} refreshKey={refreshKey} />
+
       <Tabs
         value={subTab}
         onValueChange={(v) => setSubTab(v as 'documents' | 'discrepancies' | 'tasks' | 'partners')}
@@ -236,7 +239,12 @@ export function OneShipShipmentPanel({ shipmentId }: OneShipShipmentPanelProps) 
         </TabsContent>
 
         <TabsContent value="tasks" className="mt-4">
-          <OneShipTasksTimelineTab shipmentId={shipmentId} refreshKey={refreshKey} />
+          <OneShipTasksTimelineTab
+            shipmentId={shipmentId}
+            refreshKey={refreshKey}
+            canResolve={canFullCollab}
+            onTaskUpdated={triggerRefresh}
+          />
         </TabsContent>
 
         <TabsContent value="partners" className="mt-4">
@@ -246,6 +254,7 @@ export function OneShipShipmentPanel({ shipmentId }: OneShipShipmentPanelProps) 
             ownerOrgName={summary?.ownerOrgName}
             partners={summary?.partners || []}
             onPartnerInvited={triggerRefresh}
+            onPartnerRevoked={triggerRefresh}
           />
         </TabsContent>
       </Tabs>

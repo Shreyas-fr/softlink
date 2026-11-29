@@ -223,6 +223,39 @@ export interface OneShipPendingInvitation {
   };
 }
 
+export type OneShipReadinessStatus = 'READY' | 'ACTION_REQUIRED' | 'BLOCKED' | string;
+
+export interface OneShipReadinessCheck {
+  key?: string;
+  id?: string;
+  label: string;
+  passed: boolean;
+  detail?: string | null;
+}
+
+export interface OneShipReadinessSummaryCounts {
+  verifiedDocumentCount?: number;
+  totalDocumentCount?: number;
+  verifiedDocs?: number;
+  totalDocs?: number;
+  openDiscrepancyCount?: number;
+  openDiscrepancies?: number;
+  pendingApprovalCount?: number;
+  pendingApprovals?: number;
+  openTaskCount?: number;
+  openTasks?: number;
+  missingMandatoryDocs?: string[];
+  missingMandatoryDocumentTypes?: string[];
+}
+
+export interface OneShipShipmentReadiness extends OneShipReadinessSummaryCounts {
+  shipmentId?: string;
+  status: OneShipReadinessStatus;
+  score: number;
+  checks: OneShipReadinessCheck[];
+  summary?: OneShipReadinessSummaryCounts;
+}
+
 export type BadgeTone =
   | 'default'
   | 'secondary'
@@ -232,6 +265,32 @@ export type BadgeTone =
   | 'warning'
   | 'info'
   | 'muted';
+
+export function readinessStatusVariant(status?: string | null): BadgeTone {
+  switch (status?.toUpperCase()) {
+    case 'READY':
+      return 'success';
+    case 'ACTION_REQUIRED':
+      return 'warning';
+    case 'BLOCKED':
+      return 'destructive';
+    default:
+      return 'muted';
+  }
+}
+
+export function formatReadinessStatus(status?: string | null): string {
+  switch (status?.toUpperCase()) {
+    case 'READY':
+      return 'Ready';
+    case 'ACTION_REQUIRED':
+      return 'Action Required';
+    case 'BLOCKED':
+      return 'Blocked';
+    default:
+      return status ? status.replace(/_/g, ' ') : 'Unknown';
+  }
+}
 
 export function formatDocumentType(docType: string): string {
   const found = ONESHIP_DOCUMENT_TYPE_OPTIONS.find((o) => o.value === docType);
