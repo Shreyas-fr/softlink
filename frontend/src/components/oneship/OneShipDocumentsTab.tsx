@@ -303,7 +303,11 @@ export function OneShipDocumentsTab({
       if (!res.ok || json.error) {
         throw new Error(json.error || 'Verification failed');
       }
-      toast.success(`Document marked ${status.toLowerCase()}`);
+      toast.success(
+        status === 'APPROVED'
+          ? 'Document verified and approved'
+          : 'Document marked rejected',
+      );
       await loadDocuments(false);
       onDocumentsChanged?.();
     } catch (err: any) {
@@ -485,7 +489,11 @@ export function OneShipDocumentsTab({
                   const isExpanded = expandedIds.has(doc.id);
                   const extraction = doc.extractionResult;
                   const fieldsEntries = extraction?.fields ? Object.entries(extraction.fields) : [];
+                  const isApprovedAndVerified =
+                    doc.approvalStatus === 'APPROVED' &&
+                    (!extraction || extraction.verificationStatus === 'VERIFIED');
                   const isVerified =
+                    isApprovedAndVerified ||
                     doc.approvalStatus === 'APPROVED' ||
                     extraction?.verificationStatus === 'VERIFIED';
                   const verifiedByLabel = extraction?.verifiedBy || doc.approvedBy;
@@ -509,9 +517,13 @@ export function OneShipDocumentsTab({
                               ({formatFileSize(doc.attachment.fileSize)})
                             </span>
                           ) : null}
-                          <Badge variant={approvalStatusVariant(doc.approvalStatus)}>
-                            {doc.approvalStatus}
-                          </Badge>
+                          {!isApprovedAndVerified && (
+                            <Badge variant={approvalStatusVariant(doc.approvalStatus)}>
+                              {doc.approvalStatus === 'UNVERIFIED'
+                                ? 'Unverified'
+                                : doc.approvalStatus}
+                            </Badge>
+                          )}
                           {doc.job && (
                             <Badge variant={jobStatusVariant(doc.job.status)} className="gap-1">
                               {ACTIVE_JOB_STATUSES.has(doc.job.status) && (
@@ -533,20 +545,27 @@ export function OneShipDocumentsTab({
                             <Clock className="h-3 w-3" />
                             {formatTimestamp(doc.createdAt)}
                           </span>
-                          {canVerify && doc.approvalStatus !== 'APPROVED' && (
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              disabled={verifyingId === doc.id}
-                              onClick={() => handleVerify(doc.id, 'APPROVED')}
-                            >
-                              {verifyingId === doc.id ? (
-                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                              ) : (
-                                <CheckCircle2 className="h-3.5 w-3.5 text-success" />
-                              )}
-                              Verify &amp; Approve
-                            </Button>
+                          {isApprovedAndVerified ? (
+                            <Badge variant="success" className="gap-1">
+                              <ShieldCheck className="h-3.5 w-3.5" />
+                              {verifiedByLabel ? `Verified by ${verifiedByLabel}` : 'Verified'}
+                            </Badge>
+                          ) : (
+                            canVerify && (
+                              <Button
+                                size="sm"
+                                variant="outline"
+                                disabled={verifyingId === doc.id}
+                                onClick={() => handleVerify(doc.id, 'APPROVED')}
+                              >
+                                {verifyingId === doc.id ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                ) : (
+                                  <CheckCircle2 className="h-3.5 w-3.5 text-success" />
+                                )}
+                                Verify &amp; Approve
+                              </Button>
+                            )
                           )}
                           {canVerify && doc.approvalStatus !== 'REJECTED' && (
                             <Button

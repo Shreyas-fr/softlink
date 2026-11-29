@@ -833,4 +833,275 @@ export async function oneshipCollaborationRoutes(server: FastifyInstance) {
 
     return { data: events, error: null };
   });
+
+  // 12. GET /api/v1/oneship/shipments/:shipmentId/export
+  server.get('/api/v1/oneship/shipments/:shipmentId/export', {
+    schema: {
+      description:
+        'Export a structured Verified-Packet JSON bundle for a shipment containing shipment metadata, partners, all document versions with verification state and extracted fields, discrepancies with linked correction tasks, and chronological correction history.',
+      tags: ['OneShip Collaboration'],
+      params: {
+        type: 'object',
+        required: ['shipmentId'],
+        properties: {
+          shipmentId: { type: 'string', format: 'uuid' },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    const callerOrgId = req.orgId!;
+    const actorId = req.user?.sub ?? null;
+    const { shipmentId } = req.params as { shipmentId: string };
+
+    let access: ShipmentAccessResult;
+    try {
+      access = await assertShipmentAccess(server.prisma, {
+        shipmentId,
+        callerOrgId,
+        action: 'read',
+      });
+    } catch (err) {
+      if (err instanceof ShipmentAccessError) {
+        reply.code(err.statusCode);
+        return { data: null, error: err.message };
+      }
+      throw err;
+    }
+
+    const shipment = await server.prisma.shipment.findFirst({
+      where: { id: shipmentId, orgId: access.ownerOrgId },
+      select: {
+        id: true,
+        orgId: true,
+        reference: true,
+        status: true,
+        origin: { select: { id: true, name: true, city: true, country: true } },
+        destination: { select: { id: true, name: true, city: true, country: true } },
+        customer: { select: { id: true, name: true } },
+        externalReferences: {
+          orderBy: { createdAt: 'asc' },
+          select: { id: true, refType: true, refValue: true, source: true, createdAt: true },
+        },
+        partners: {
+          orderBy: { createdAt: 'asc' },
+          select: {
+            id: true,
+            partnerOrgId: true,
+            partnerRole: true,
+            status: true,
+            acceptedAt: true,
+          },
+        },
+      },
+    });
+
+    if (!shipment) {
+      reply.code(404);
+      return { data: null, error: 'Shipment not found' };
+    }
+
+    const [orgRows, documentVersions, discrepancyRows, eventRows] = await Promise.all([
+      server.prisma.organization.findMany({
+        where: {
+          id: {
+            in: Array.from(new Set([shipment.orgId, ...shipment.partners.map((p) => p.partnerOrgId)])),
+          },
+        },
+        select: { id: true, name: true },
+      }),
+      server.prisma.documentVersion.findMany({
+        where: { orgId: access.ownerOrgId, shipmentId },
+        include: {
+          attachment: {
+            select: { fileName: true, mimeType: true, fileSize: true },
+          },
+          extractionResults: {
+            orderBy: { createdAt: 'desc' },
+            take: 1,
+            select: {
+              documentType: true,
+              schemaVersion: true,
+              fields: true,
+              warnings: true,
+              model: true,
+              isCachedFallback: true,
+              verificationStatus: true,
+              verifiedBy: true,
+              verifiedAt: true,
+            },
+          },
+        },
+        orderBy: [{ documentType: 'asc' }, { version: 'desc' }],
+      }),
+      server.prisma.documentDiscrepancy.findMany({
+        where: { orgId: access.ownerOrgId, shipmentId },
+        orderBy: [{ createdAt: 'asc' }],
+      }),
+      server.prisma.shipmentEvent.findMany({
+        where: {
+          shipmentId,
+          shipment: { orgId: access.ownerOrgId },
+        },
+        orderBy: [{ eventTime: 'asc' }],
+      }),
+    ]);
+
+    const taskIds = discrepancyRows
+      .map((d) => d.correctionTaskId)
+      .filter((id): id is string => Boolean(id));
+
+    const issues = taskIds.length
+      ? await server.prisma.issue.findMany({
+          where: { orgId: access.ownerOrgId, id: { in: taskIds } },
+          select: {
+            id: true,
+            title: true,
+            status: true,
+            priority: true,
+            resolution: true,
+            resolvedAt: true,
+          },
+        })
+      : [];
+    const issueById = new Map(issues.map((issue) => [issue.id, issue]));
+    const orgNameById = new Map(orgRows.map((o) => [o.id, o.name]));
+
+    const partners = shipment.partners.map((p) => ({
+      partnerOrgId: p.partnerOrgId,
+      partnerOrgName: orgNameById.get(p.partnerOrgId) ?? null,
+      partnerRole: p.partnerRole,
+      status: p.status,
+      acceptedAt: p.acceptedAt,
+    }));
+
+    const documents = documentVersions.map((doc) => {
+      const extraction = doc.extractionResults[0] ?? null;
+      const verificationStatus: 'VERIFIED' | 'UNVERIFIED' =
+        extraction?.verificationStatus === 'VERIFIED' ? 'VERIFIED' : 'UNVERIFIED';
+
+      return {
+        id: doc.id,
+        documentGroupId: doc.documentGroupId,
+        documentType: doc.documentType,
+        version: doc.version,
+        isLatest: doc.isLatest,
+        uploadedByOrgId: doc.uploadedByOrgId,
+        uploadedBy: doc.uploadedBy,
+        createdAt: doc.createdAt,
+        attachment: doc.attachment
+          ? {
+              fileName: doc.attachment.fileName,
+              mimeType: doc.attachment.mimeType,
+              fileSize: doc.attachment.fileSize,
+            }
+          : null,
+        approvalStatus: doc.approvalStatus,
+        approvedBy: doc.approvedBy,
+        approvedAt: doc.approvedAt,
+        verificationStatus,
+        verifiedBy: extraction?.verifiedBy ?? null,
+        verifiedAt: extraction?.verifiedAt ?? null,
+        isCachedFallback: extraction?.isCachedFallback ?? false,
+        schemaVersion: extraction?.schemaVersion ?? null,
+        model: extraction?.model ?? null,
+        warnings: extraction?.warnings ?? [],
+        extractedFields: extraction?.fields ?? {},
+      };
+    });
+
+    const discrepancies = discrepancyRows.map((d) => {
+      const task = d.correctionTaskId ? (issueById.get(d.correctionTaskId) ?? null) : null;
+      return {
+        id: d.id,
+        documentIds: d.documentIds,
+        fieldName: d.fieldName,
+        discrepancyType: d.discrepancyType,
+        valueA: d.valueA,
+        valueB: d.valueB,
+        valueShipment: d.valueShipment,
+        severity: d.severity,
+        explanation: d.explanation,
+        recommendedAction: d.recommendedAction,
+        reviewStatus: d.reviewStatus,
+        resolvedBy: d.resolvedBy,
+        resolvedAt: d.resolvedAt,
+        createdAt: d.createdAt,
+        correctionTask: task
+          ? {
+              id: task.id,
+              title: task.title,
+              status: task.status,
+              priority: task.priority,
+              resolution: task.resolution,
+              resolvedAt: task.resolvedAt,
+            }
+          : null,
+      };
+    });
+
+    const correctionHistory = eventRows.map((evt) => ({
+      id: evt.id,
+      eventType: evt.eventType,
+      description: evt.description,
+      source: evt.source,
+      eventTime: evt.eventTime,
+      rawPayload: evt.rawPayload,
+    }));
+
+    const latestDocuments = documents.filter((d) => d.isLatest);
+    const unverifiedDocumentCount = latestDocuments.filter(
+      (d) => d.approvalStatus !== 'APPROVED' || d.verificationStatus !== 'VERIFIED',
+    ).length;
+    const openDiscrepancyCount = discrepancies.filter((d) => d.reviewStatus === 'OPEN').length;
+    const fullyVerified =
+      latestDocuments.length > 0 && unverifiedDocumentCount === 0 && openDiscrepancyCount === 0;
+
+    const generatedAt = new Date().toISOString();
+    const schemaVersion = 'oneship-verified-packet-v1';
+
+    await server.prisma.auditLog.create({
+      data: {
+        orgId: access.ownerOrgId,
+        entityType: 'shipment',
+        entityId: shipmentId,
+        action: 'shipment.packet_exported',
+        description: `Exported verified packet for shipment ${shipment.reference} (fullyVerified=${fullyVerified}, unverifiedDocuments=${unverifiedDocumentCount}, openDiscrepancies=${openDiscrepancyCount})`,
+        userId: actorId,
+        changes: {
+          schemaVersion,
+          exportedByOrgId: callerOrgId,
+          fullyVerified,
+          unverifiedDocumentCount,
+          openDiscrepancyCount,
+          documentCount: documents.length,
+        } as Prisma.InputJsonValue,
+      },
+    });
+
+    return {
+      data: {
+        schemaVersion,
+        disclaimer:
+          'Export format for downstream systems; not an integration with Logi-Sys or Live IMPEX.',
+        generatedAt,
+        fullyVerified,
+        unverifiedDocumentCount,
+        openDiscrepancyCount,
+        shipment: {
+          id: shipment.id,
+          reference: shipment.reference,
+          status: shipment.status,
+          origin: shipment.origin,
+          destination: shipment.destination,
+          customer: shipment.customer,
+          externalReferences: shipment.externalReferences,
+        },
+        partners,
+        documents,
+        discrepancies,
+        correctionHistory,
+      },
+      error: null,
+    };
+  });
 }

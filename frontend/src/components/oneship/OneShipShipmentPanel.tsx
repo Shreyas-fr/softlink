@@ -2,15 +2,18 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  Download,
   FileText,
   Handshake,
   Loader2,
   ShieldAlert,
   Sparkles,
 } from 'lucide-react';
+import { toast } from 'sonner';
 
 import { API_URL } from '../../api';
 import { Badge } from '@/components/ui/badge';
+import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { OneShipDocumentsTab } from './OneShipDocumentsTab';
@@ -32,6 +35,7 @@ export function OneShipShipmentPanel({ shipmentId }: OneShipShipmentPanelProps) 
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
+  const [exporting, setExporting] = useState(false);
 
   const loadSummary = useCallback(async () => {
     try {
@@ -58,6 +62,52 @@ export function OneShipShipmentPanel({ shipmentId }: OneShipShipmentPanelProps) 
     setRefreshKey((k) => k + 1);
     loadSummary();
   }, [loadSummary]);
+
+  const handleExportPacket = async () => {
+    setExporting(true);
+    try {
+      const res = await fetch(`${API_URL}/api/v1/oneship/shipments/${shipmentId}/export`);
+      const json = await res.json();
+      if (!res.ok || json.error) {
+        throw new Error(json.error || 'Failed to export shipment packet');
+      }
+      const packet = json.data;
+      const rawRef = summary?.reference?.trim();
+      const safeRef = rawRef
+        ? rawRef.replace(/[^a-zA-Z0-9._-]+/g, '-')
+        : shipmentId.slice(0, 8);
+      const filename = `oneship-packet-${safeRef}.json`;
+
+      const blob = new Blob([JSON.stringify(packet, null, 2)], {
+        type: 'application/json',
+      });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = filename;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+
+      const fullyVerified = Boolean(
+        packet?.fullyVerified ??
+        packet?.verificationSummary?.fullyVerified ??
+        packet?.verification?.fullyVerified,
+      );
+      if (fullyVerified) {
+        toast.success(`Exported ${filename} — all documents verified (fullyVerified: true)`);
+      } else {
+        toast.warning(
+          `Exported ${filename} — shipment still has unverified documents (fullyVerified: false)`,
+        );
+      }
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to export shipment packet');
+    } finally {
+      setExporting(false);
+    }
+  };
 
   if (loading) {
     return (
@@ -91,19 +141,40 @@ export function OneShipShipmentPanel({ shipmentId }: OneShipShipmentPanelProps) 
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-4 py-2.5">
-        <div className="flex items-center gap-2">
-          <Sparkles className="h-4 w-4 text-primary" />
-          <span className="text-sm font-semibold">OneShip Document Intelligence &amp; Collaboration</span>
-          <Badge variant={isOwner ? 'default' : 'info'}>
-            Role: {formatPartnerRole(accessRole)}
-          </Badge>
+      <div className="flex flex-col gap-1.5 rounded-lg border border-border bg-muted/30 px-4 py-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <Sparkles className="h-4 w-4 text-primary" />
+            <span className="text-sm font-semibold">OneShip Document Intelligence &amp; Collaboration</span>
+            <Badge variant={isOwner ? 'default' : 'info'}>
+              Role: {formatPartnerRole(accessRole)}
+            </Badge>
+            {summary?.ownerOrgName && (
+              <span className="text-xs text-muted-foreground">
+                Owner: <span className="font-medium text-foreground">{summary.ownerOrgName}</span>
+              </span>
+            )}
+          </div>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={handleExportPacket}
+            disabled={exporting}
+            className="gap-1.5"
+          >
+            {exporting ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Download className="h-3.5 w-3.5" />
+            )}
+            Export packet (JSON)
+          </Button>
         </div>
-        {summary?.ownerOrgName && (
-          <span className="text-xs text-muted-foreground">
-            Owner: <span className="font-medium text-foreground">{summary.ownerOrgName}</span>
+        <div className="flex justify-end">
+          <span className="text-[11px] text-muted-foreground">
+            Export format for downstream systems; not an integration with Logi-Sys or Live IMPEX.
           </span>
-        )}
+        </div>
       </div>
 
       <Tabs
