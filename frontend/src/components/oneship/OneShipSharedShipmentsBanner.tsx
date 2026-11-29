@@ -51,9 +51,9 @@ export function OneShipSharedShipmentsBanner() {
       if (shipRes.ok) {
         const shipJson = await shipRes.json();
         const all: OneShipShipmentSummary[] = shipJson.data || [];
-        // Show shipments shared with this org (partner access) so partner orgs
-        // immediately see and open them even when single-org /api/v1/shipments is empty.
-        setSharedShipments(all.filter((s) => !s.isOwner));
+        // Show all OneShip collaborative shipments (owned + partner-shared) so both
+        // exporters and invited partner orgs can open them directly from /shipments.
+        setSharedShipments(all);
       }
     } catch {
       // Non-blocking banner — ignore transient errors
