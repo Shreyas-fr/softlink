@@ -1,15 +1,20 @@
 /**
- * Idempotent OneShip Multi-Org Demo Seed Script
+ * Idempotent OneShip Multi-Org Demo Seed & Reset Script
  *
  * Usage:
  *   DATABASE_URL="postgresql://..." npx tsx src/scripts/seedOneShipDemo.ts
+ *   DATABASE_URL="postgresql://..." npx tsx src/scripts/seedOneShipDemo.ts --reset-demo-shipment
+ *   DATABASE_URL="postgresql://..." npx tsx src/scripts/seedOneShipDemo.ts --with-partners
  */
 
+import { createHash } from 'node:crypto';
 import { PrismaClient } from '@prisma/client';
 import { AuthService } from '../services/AuthService.js';
 import { seedSystemRoles } from '../auth/seedRoles.js';
 
 const DEMO_PASSWORD = process.env.ONESHIP_DEMO_PASSWORD || 'OneShipDemo123!';
+const DEMO_TRANSPORTER_API_KEY =
+  process.env.ONESHIP_DEMO_TRANSPORTER_API_KEY || 'os_demo_transporter_key_2026';
 
 interface DemoOrgSpec {
   key: string;
@@ -129,7 +134,68 @@ async function upsertDemoUser(
   return user;
 }
 
+async function resetDemoShipmentData(prisma: PrismaClient, shipmentId: string, ownerOrgId: string) {
+  const counts = await prisma.$transaction(async (tx) => {
+    const extractionResults = await tx.documentExtractionResult.deleteMany({
+      where: { shipmentId },
+    });
+    const processingJobs = await tx.documentProcessingJob.deleteMany({
+      where: { shipmentId },
+    });
+    const documentVersions = await tx.documentVersion.deleteMany({
+      where: { shipmentId },
+    });
+    const discrepancies = await tx.documentDiscrepancy.deleteMany({
+      where: { shipmentId },
+    });
+    const integrationEvents = await tx.integrationEvent.deleteMany({
+      where: { shipmentId },
+    });
+    const partners = await tx.shipmentPartner.deleteMany({
+      where: { shipmentId },
+    });
+    const shipmentEvents = await tx.shipmentEvent.deleteMany({
+      where: { shipmentId },
+    });
+    const complianceIssues = await tx.issue.deleteMany({
+      where: {
+        orgId: ownerOrgId,
+        sourceEntityType: 'shipment',
+        sourceEntityId: shipmentId,
+        category: 'compliance',
+      },
+    });
+
+    await tx.shipmentEvent.create({
+      data: {
+        shipmentId,
+        eventType: 'oneship.shipment_created',
+        description: 'Shipment SHP-MUM-HAM-001 created (Mumbai JNPT Port -> Hamburg Port Terminal)',
+        source: 'system',
+        eventTime: new Date(),
+      },
+    });
+
+    return {
+      documentExtractionResults: extractionResults.count,
+      documentProcessingJobs: processingJobs.count,
+      documentVersions: documentVersions.count,
+      documentDiscrepancies: discrepancies.count,
+      integrationEvents: integrationEvents.count,
+      shipmentPartners: partners.count,
+      shipmentEvents: shipmentEvents.count,
+      complianceIssues: complianceIssues.count,
+    };
+  });
+
+  return counts;
+}
+
 async function main() {
+  const args = new Set(process.argv.slice(2));
+  const resetDemoShipment = args.has('--reset-demo-shipment');
+  const withPartners = args.has('--with-partners');
+
   const prisma = new PrismaClient();
   const authService = new AuthService(prisma);
 
@@ -155,6 +221,30 @@ async function main() {
     }
 
     const exporterOrgId = seededOrgs.exporter.orgId;
+    const transporterOrgId = seededOrgs.transporter.orgId;
+
+    // Ensure Demo Transporter has an active deterministic demo API key (hashed with SHA-256)
+    const transporterKeyHash = createHash('sha256')
+      .update(DEMO_TRANSPORTER_API_KEY)
+      .digest('hex');
+    const transporterKeyPrefix = DEMO_TRANSPORTER_API_KEY.slice(0, 12);
+
+    const transporterApiKeyRecord = await prisma.apiKey.upsert({
+      where: { keyHash: transporterKeyHash },
+      create: {
+        orgId: transporterOrgId,
+        name: 'Demo Transporter Webhook Key',
+        keyHash: transporterKeyHash,
+        keyPrefix: transporterKeyPrefix,
+        active: true,
+      },
+      update: {
+        orgId: transporterOrgId,
+        name: 'Demo Transporter Webhook Key',
+        keyPrefix: transporterKeyPrefix,
+        active: true,
+      },
+    });
 
     // Customer: Hamburg Maritime Imports GmbH
     let customer = await prisma.customer.findFirst({
@@ -245,7 +335,12 @@ async function main() {
       });
     }
 
-    // External Reference: FORWARDER_REF / FWD-1024
+    let resetDeletedCounts: Record<string, number> | null = null;
+    if (resetDemoShipment) {
+      resetDeletedCounts = await resetDemoShipmentData(prisma, shipment.id, exporterOrgId);
+    }
+
+    // External Reference: FORWARDER_REF / FWD-1024 (always preserved)
     const externalRef = await prisma.shipmentExternalReference.upsert({
       where: {
         orgId_refType_refValue: {
@@ -267,8 +362,49 @@ async function main() {
       },
     });
 
+    // Optional --with-partners: invite & accept Demo Transporter on SHP-MUM-HAM-001
+    let transporterPartnerStatus: string | null = null;
+    if (withPartners) {
+      const partner = await prisma.shipmentPartner.upsert({
+        where: {
+          shipmentId_partnerOrgId: {
+            shipmentId: shipment.id,
+            partnerOrgId: transporterOrgId,
+          },
+        },
+        create: {
+          orgId: exporterOrgId,
+          shipmentId: shipment.id,
+          partnerOrgId: transporterOrgId,
+          partnerRole: 'TRANSPORTER',
+          status: 'ACCEPTED',
+          invitedBy: seededOrgs.exporter.userId,
+          invitedEmail: seededOrgs.transporter.email,
+          acceptedAt: new Date(),
+        },
+        update: {
+          partnerRole: 'TRANSPORTER',
+          status: 'ACCEPTED',
+          acceptedAt: new Date(),
+        },
+      });
+      transporterPartnerStatus = partner.status;
+    }
+
     const summary = {
       status: 'ok',
+      resetPerformed: resetDemoShipment,
+      resetDeletedCounts,
+      withPartners,
+      transporterPartnerStatus,
+      transporterWebhookApiKey: {
+        id: transporterApiKeyRecord.id,
+        orgId: transporterOrgId,
+        name: transporterApiKeyRecord.name,
+        keyPrefix: transporterApiKeyRecord.keyPrefix,
+        apiKey: DEMO_TRANSPORTER_API_KEY,
+        active: transporterApiKeyRecord.active,
+      },
       organizations: seededOrgs,
       shipment: {
         id: shipment.id,

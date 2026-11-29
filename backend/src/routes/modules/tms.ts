@@ -65,6 +65,10 @@ import { brokerReportRoutes } from '../brokerReports.js';
 import { reportsDashboardRoutes } from '../reportsDashboard.js';
 import { oneshipDocumentRoutes } from '../oneshipDocuments.js';
 import { oneshipCollaborationRoutes } from '../oneshipCollaboration.js';
+import {
+  oneshipWebhookPublicRoutes,
+  oneshipWebhookAdminRoutes,
+} from '../oneshipWebhooks.js';
 
 /**
  * Registered at the root, outside the JWT scope. These routes are public or authenticate
@@ -89,6 +93,8 @@ export async function registerTmsPublicRoutes(server: FastifyInstance): Promise<
   await server.register(ediImportRoutes);
   // Carrier callbacks authenticate by signature; the admin routes are in the JWT scope below.
   await server.register(carrierTrackingWebhookRoutes);
+  // OneShip webhook ingestion authenticates by X-API-Key; admin routes are in the JWT scope below.
+  await server.register(oneshipWebhookPublicRoutes);
 }
 
 /** Registered inside the JWT scope: an internal user token is required. */
@@ -137,4 +143,5 @@ export async function registerTmsAuthenticatedRoutes(app: FastifyInstance): Prom
   await app.register(reportsDashboardRoutes);
   await app.register(oneshipDocumentRoutes);
   await app.register(oneshipCollaborationRoutes);
+  await app.register(oneshipWebhookAdminRoutes);
 }
