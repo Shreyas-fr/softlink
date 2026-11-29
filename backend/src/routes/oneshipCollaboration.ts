@@ -9,6 +9,9 @@ import {
 } from '../services/docIntelligence/shipmentAccess.js';
 import { runShipmentComparison } from '../services/docIntelligence/DiscrepancyOrchestrator.js';
 import { assessShipmentReadiness } from '../services/docIntelligence/ReadinessEngine.js';
+import { checkAndRecordActorRateLimit } from '../services/docIntelligence/rateLimiter.js';
+import { assessShipmentSla } from '../services/docIntelligence/SlaEscalationEngine.js';
+import { answerShipmentQuestion } from '../services/docIntelligence/ShipmentAssistantService.js';
 import { extractDocumentSha256 } from './oneshipDocuments.js';
 
 const LOGISTICS_V1_DIFF_FIELDS = [
@@ -896,6 +899,31 @@ export async function oneshipCollaborationRoutes(server: FastifyInstance) {
     const callerOrgId = req.orgId!;
     const actorId = req.user?.sub ?? null;
     const { shipmentId } = req.params as { shipmentId: string };
+
+    // Per-actor sliding-window rate limit
+    const rateKey = `shipment_export:${callerOrgId}:${actorId ?? 'anon'}`;
+    const rateLimit = checkAndRecordActorRateLimit(rateKey);
+    if (!rateLimit.allowed) {
+      await server.prisma.auditLog.create({
+        data: {
+          orgId: callerOrgId,
+          entityType: 'security',
+          entityId: actorId ?? callerOrgId,
+          action: 'security.rate_limit_exceeded',
+          description: `Rate limit exceeded on shipment packet export for ${shipmentId}`,
+          userId: actorId,
+          changes: {
+            route: 'GET /api/v1/oneship/shipments/:shipmentId/export',
+            shipmentId,
+            limit: rateLimit.limit,
+            actorKey: rateKey,
+          } as Prisma.InputJsonValue,
+        },
+      });
+      reply.header('Retry-After', String(rateLimit.retryAfterSeconds));
+      reply.code(429);
+      return { data: null, error: 'Rate limit exceeded. Please retry later.' };
+    }
 
     let access: ShipmentAccessResult;
     try {
@@ -2037,5 +2065,431 @@ export async function oneshipCollaborationRoutes(server: FastifyInstance) {
       },
       error: null,
     };
+  });
+
+  // 21. POST /api/v1/oneship/security/revoke-sessions
+  server.post('/api/v1/oneship/security/revoke-sessions', {
+    schema: {
+      description: 'Revoke all active sessions for the authenticated user and record an audit event.',
+      tags: ['OneShip Collaboration'],
+    },
+  }, async (req, reply) => {
+    const callerOrgId = req.orgId!;
+    const actorId = req.user?.sub ?? null;
+    const actorEmail = req.user?.email ?? null;
+
+    if (!actorId) {
+      reply.code(401);
+      return { data: null, error: 'Authentication required' };
+    }
+
+    // tenancy-exempt: Session is scoped to the authenticated user (req.user.sub)
+    const deleted = await server.prisma.session.deleteMany({
+      where: { userId: actorId },
+    });
+
+    await server.prisma.auditLog.create({
+      data: {
+        orgId: callerOrgId,
+        entityType: 'user',
+        entityId: actorId,
+        action: 'security.sessions_revoked',
+        description: `Revoked ${deleted.count} active session(s) for ${actorEmail ?? actorId}`,
+        userId: actorId,
+        userName: actorEmail,
+        changes: {
+          revokedCount: deleted.count,
+          callerOrgId,
+        } as Prisma.InputJsonValue,
+      },
+    });
+
+    return {
+      data: { revokedCount: deleted.count },
+      error: null,
+    };
+  });
+
+  // 22. GET /api/v1/oneship/shipments/:shipmentId/sla
+  server.get('/api/v1/oneship/shipments/:shipmentId/sla', {
+    schema: {
+      description: 'Compute deterministic SLA deadlines, overdue items, compliance rate, and escalation status for a shipment.',
+      tags: ['OneShip Collaboration'],
+      params: {
+        type: 'object',
+        required: ['shipmentId'],
+        properties: {
+          shipmentId: { type: 'string', format: 'uuid' },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    const callerOrgId = req.orgId!;
+    const { shipmentId } = req.params as { shipmentId: string };
+
+    let access: ShipmentAccessResult;
+    try {
+      access = await assertShipmentAccess(server.prisma, {
+        shipmentId,
+        callerOrgId,
+        action: 'read',
+      });
+    } catch (err) {
+      if (err instanceof ShipmentAccessError) {
+        reply.code(err.statusCode);
+        return { data: null, error: err.message };
+      }
+      throw err;
+    }
+
+    const [discrepancies, tasks] = await Promise.all([
+      server.prisma.documentDiscrepancy.findMany({
+        where: { orgId: access.ownerOrgId, shipmentId },
+        select: {
+          id: true,
+          fieldName: true,
+          severity: true,
+          reviewStatus: true,
+          createdAt: true,
+          resolvedAt: true,
+        },
+      }),
+      server.prisma.issue.findMany({
+        where: {
+          orgId: access.ownerOrgId,
+          sourceEntityType: 'shipment',
+          sourceEntityId: shipmentId,
+        },
+        select: {
+          id: true,
+          title: true,
+          priority: true,
+          status: true,
+          assigneeName: true,
+          createdAt: true,
+          resolvedAt: true,
+        },
+      }),
+    ]);
+
+    const sla = assessShipmentSla({ discrepancies, tasks });
+    return { data: sla, error: null };
+  });
+
+  // 23. POST /api/v1/oneship/shipments/:shipmentId/sla/escalate
+  server.post('/api/v1/oneship/shipments/:shipmentId/sla/escalate', {
+    schema: {
+      description: 'Escalate overdue SLA items on a shipment by notifying owning organization users and logging audit/timeline events.',
+      tags: ['OneShip Collaboration'],
+      params: {
+        type: 'object',
+        required: ['shipmentId'],
+        properties: {
+          shipmentId: { type: 'string', format: 'uuid' },
+        },
+      },
+      body: {
+        type: 'object',
+        properties: {
+          reason: { type: 'string', maxLength: 1000 },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    const callerOrgId = req.orgId!;
+    const actorId = req.user?.sub ?? null;
+    const { shipmentId } = req.params as { shipmentId: string };
+    const body = (req.body ?? {}) as { reason?: string };
+    const reason = typeof body.reason === 'string' ? body.reason.trim() : '';
+
+    let access: ShipmentAccessResult;
+    try {
+      access = await assertShipmentAccess(server.prisma, {
+        shipmentId,
+        callerOrgId,
+        action: 'resolve_discrepancy',
+      });
+    } catch (err) {
+      if (err instanceof ShipmentAccessError) {
+        reply.code(err.statusCode);
+        return { data: null, error: err.message };
+      }
+      throw err;
+    }
+
+    const [discrepancies, tasks] = await Promise.all([
+      server.prisma.documentDiscrepancy.findMany({
+        where: { orgId: access.ownerOrgId, shipmentId },
+        select: {
+          id: true,
+          fieldName: true,
+          severity: true,
+          reviewStatus: true,
+          createdAt: true,
+          resolvedAt: true,
+        },
+      }),
+      server.prisma.issue.findMany({
+        where: {
+          orgId: access.ownerOrgId,
+          sourceEntityType: 'shipment',
+          sourceEntityId: shipmentId,
+        },
+        select: {
+          id: true,
+          title: true,
+          priority: true,
+          status: true,
+          assigneeName: true,
+          createdAt: true,
+          resolvedAt: true,
+        },
+      }),
+    ]);
+
+    const sla = assessShipmentSla({ discrepancies, tasks });
+    const now = new Date();
+
+    const notifiedUserIds = await server.prisma.$transaction(async (tx) => {
+      const ownerUsers = tx.user?.findMany
+        ? await tx.user.findMany({
+            where: { organizationId: access.ownerOrgId, active: true },
+            select: { id: true },
+          })
+        : [];
+
+      const notifTitle = `SLA Escalation: Shipment ${access.shipment.reference}`;
+      const notifBody =
+        `${sla.overdueCount} overdue item(s) detected (SLA compliance ${sla.slaCompliancePercent}%).` +
+        (reason ? ` Note: ${reason}` : '');
+
+      if (tx.notification?.create) {
+        for (const u of ownerUsers) {
+          await tx.notification.create({
+            data: {
+              userId: u.id,
+              orgId: access.ownerOrgId,
+              title: notifTitle,
+              body: notifBody,
+              category: 'exception',
+              severity: 'error',
+              entityType: 'shipment',
+              entityId: shipmentId,
+              actionUrl: `/oneship/shipments/${shipmentId}`,
+              eventType: 'oneship.sla_escalated',
+            },
+          });
+        }
+      }
+
+      await tx.auditLog.create({
+        data: {
+          orgId: access.ownerOrgId,
+          entityType: 'shipment',
+          entityId: shipmentId,
+          action: 'sla.escalated',
+          description: `Escalated SLA for shipment ${access.shipment.reference} (${sla.overdueCount} overdue item(s))`,
+          userId: actorId,
+          changes: {
+            shipmentId,
+            overdueCount: sla.overdueCount,
+            slaCompliancePercent: sla.slaCompliancePercent,
+            notifiedUserCount: ownerUsers.length,
+            reason: reason || null,
+            escalatedByOrgId: callerOrgId,
+          } as Prisma.InputJsonValue,
+        },
+      });
+
+      await tx.shipmentEvent.create({
+        data: {
+          shipmentId,
+          eventType: 'oneship.sla_escalated',
+          description: `SLA escalation triggered (${sla.overdueCount} overdue item(s))${reason ? `: ${reason}` : ''}`,
+          source: 'user',
+          eventTime: now,
+          rawPayload: {
+            overdueCount: sla.overdueCount,
+            slaCompliancePercent: sla.slaCompliancePercent,
+            notifiedUserCount: ownerUsers.length,
+            reason: reason || null,
+            escalatedBy: actorId,
+            escalatedByOrgId: callerOrgId,
+          } as Prisma.InputJsonValue,
+        },
+      });
+
+      return ownerUsers.map((u) => u.id);
+    });
+
+    return {
+      data: {
+        escalated: true,
+        overdueCount: sla.overdueCount,
+        notifiedCount: notifiedUserIds.length,
+        sla,
+      },
+      error: null,
+    };
+  });
+
+  // 24. POST /api/v1/oneship/shipments/:shipmentId/assistant/query
+  server.post('/api/v1/oneship/shipments/:shipmentId/assistant/query', {
+    schema: {
+      description: 'Permission-scoped, read-only Shipment Intelligence Assistant grounded strictly in authorized shipment records.',
+      tags: ['OneShip Collaboration'],
+      params: {
+        type: 'object',
+        required: ['shipmentId'],
+        properties: {
+          shipmentId: { type: 'string', format: 'uuid' },
+        },
+      },
+      body: {
+        type: 'object',
+        required: ['question'],
+        additionalProperties: false,
+        properties: {
+          question: { type: 'string', minLength: 1, maxLength: 1000 },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    const callerOrgId = req.orgId!;
+    const { shipmentId } = req.params as { shipmentId: string };
+    const { question } = (req.body ?? {}) as { question?: string };
+
+    // Authorization check FIRST — outsiders & revoked partners fail closed (404) before any data is read
+    let access: ShipmentAccessResult;
+    try {
+      access = await assertShipmentAccess(server.prisma, {
+        shipmentId,
+        callerOrgId,
+        action: 'read',
+      });
+    } catch (err) {
+      if (err instanceof ShipmentAccessError) {
+        reply.code(err.statusCode);
+        return { data: null, error: err.message };
+      }
+      throw err;
+    }
+
+    const trimmedQuestion = typeof question === 'string' ? question.trim() : '';
+    if (!trimmedQuestion) {
+      reply.code(400);
+      return { data: null, error: 'question is required' };
+    }
+
+    const [documentVersions, discrepancies, tasks, events] = await Promise.all([
+      server.prisma.documentVersion.findMany({
+        where: { orgId: access.ownerOrgId, shipmentId },
+        include: {
+          attachment: { select: { fileName: true } },
+          processingJobs: {
+            orderBy: { createdAt: 'desc' },
+            take: 1,
+            select: { status: true },
+          },
+          extractionResults: {
+            orderBy: { createdAt: 'desc' },
+            take: 1,
+            select: { id: true, fields: true, verificationStatus: true },
+          },
+        },
+        orderBy: [{ version: 'asc' }],
+      }),
+      server.prisma.documentDiscrepancy.findMany({
+        where: { orgId: access.ownerOrgId, shipmentId },
+        orderBy: [{ createdAt: 'desc' }],
+      }),
+      server.prisma.issue.findMany({
+        where: {
+          orgId: access.ownerOrgId,
+          sourceEntityType: 'shipment',
+          sourceEntityId: shipmentId,
+        },
+        orderBy: [{ createdAt: 'desc' }],
+      }),
+      server.prisma.shipmentEvent.findMany({
+        where: {
+          shipmentId,
+          shipment: { orgId: access.ownerOrgId },
+        },
+        orderBy: [{ eventTime: 'desc' }],
+        take: 30,
+      }),
+    ]);
+
+    const readiness = assessShipmentReadiness({
+      documents: documentVersions
+        .filter((d) => d.isLatest)
+        .map((doc) => {
+          const latestJob = doc.processingJobs?.[0] ?? null;
+          const latestExtraction = doc.extractionResults?.[0] ?? null;
+          const extractionCompleted =
+            Boolean(latestExtraction) &&
+            (!latestJob || latestJob.status === 'COMPLETED' || latestJob.status === 'NEEDS_REVIEW');
+          return {
+            id: doc.id,
+            documentType: doc.documentType,
+            version: doc.version,
+            isLatest: doc.isLatest,
+            approvalStatus: doc.approvalStatus,
+            fileName: doc.attachment?.fileName ?? null,
+            extractionCompleted,
+            verificationStatus: latestExtraction?.verificationStatus ?? null,
+          };
+        }),
+      discrepancies,
+      tasks,
+    });
+
+    const sla = assessShipmentSla({ discrepancies, tasks });
+
+    const response = answerShipmentQuestion(trimmedQuestion, {
+      shipment: {
+        id: access.shipment.id,
+        reference: access.shipment.reference,
+        status: access.shipment.status,
+      },
+      documents: documentVersions.map((doc) => ({
+        id: doc.id,
+        documentGroupId: doc.documentGroupId,
+        documentType: doc.documentType,
+        version: doc.version,
+        isLatest: doc.isLatest,
+        approvalStatus: doc.approvalStatus,
+        fileName: doc.attachment?.fileName ?? null,
+        extractedFields: ((doc.extractionResults?.[0]?.fields ?? {}) as Record<string, unknown>),
+      })),
+      discrepancies: discrepancies.map((d) => ({
+        id: d.id,
+        fieldName: d.fieldName,
+        discrepancyType: d.discrepancyType,
+        severity: d.severity,
+        reviewStatus: d.reviewStatus,
+        valueA: d.valueA,
+        valueB: d.valueB,
+        explanation: d.explanation,
+        recommendedAction: d.recommendedAction,
+      })),
+      readiness,
+      sla,
+      tasks: tasks.map((t) => ({
+        id: t.id,
+        title: t.title,
+        status: t.status,
+        priority: t.priority,
+        assigneeName: t.assigneeName,
+      })),
+      timeline: events.map((e) => ({
+        eventType: e.eventType,
+        description: e.description ?? '',
+        eventTime: e.eventTime,
+      })),
+    });
+
+    return { data: response, error: null };
   });
 }

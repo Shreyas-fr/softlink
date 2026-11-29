@@ -18,6 +18,25 @@ import {
   ShipmentAccessError,
   type ShipmentAccessResult,
 } from '../services/docIntelligence/shipmentAccess.js';
+import { scanDocumentBuffer } from '../services/docIntelligence/DocumentScannerService.js';
+import { checkAndRecordActorRateLimit } from '../services/docIntelligence/rateLimiter.js';
+
+export const DEFAULT_APPROVAL_MATRIX_CONFIG: Readonly<
+  Record<string, { requiredReviewerRoles: readonly string[]; minimumApprovals: number }>
+> = {
+  COMMERCIAL_INVOICE: {
+    requiredReviewerRoles: ['OWNER', 'EXPORTER', 'CUSTOMS_BROKER'],
+    minimumApprovals: 1,
+  },
+  PACKING_LIST: {
+    requiredReviewerRoles: ['OWNER', 'EXPORTER', 'FREIGHT_FORWARDER'],
+    minimumApprovals: 1,
+  },
+  BILL_OF_LADING: {
+    requiredReviewerRoles: ['OWNER', 'FREIGHT_FORWARDER', 'CUSTOMS_BROKER'],
+    minimumApprovals: 1,
+  },
+};
 
 const MAX_ONESHIP_FILE_SIZE = 15 * 1024 * 1024; // 15 MB
 
@@ -113,7 +132,33 @@ export async function oneshipDocumentRoutes(server: FastifyInstance) {
     },
   }, async (req, reply) => {
     const callerOrgId = req.orgId!;
+    const actorId = req.user?.sub ?? null;
     const { shipmentId } = req.params as { shipmentId: string };
+
+    // Per-actor sliding-window rate limit
+    const rateKey = `document_upload:${callerOrgId}:${actorId ?? 'anon'}`;
+    const rateLimit = checkAndRecordActorRateLimit(rateKey);
+    if (!rateLimit.allowed) {
+      await server.prisma.auditLog.create({
+        data: {
+          orgId: callerOrgId,
+          entityType: 'security',
+          entityId: actorId ?? callerOrgId,
+          action: 'security.rate_limit_exceeded',
+          description: `Rate limit exceeded on document upload for shipment ${shipmentId}`,
+          userId: actorId,
+          changes: {
+            route: 'POST /api/v1/oneship/shipments/:shipmentId/documents',
+            shipmentId,
+            limit: rateLimit.limit,
+            actorKey: rateKey,
+          } as Prisma.InputJsonValue,
+        },
+      });
+      reply.header('Retry-After', String(rateLimit.retryAfterSeconds));
+      reply.code(429);
+      return { data: null, error: 'Rate limit exceeded. Please retry later.' };
+    }
 
     let access: ShipmentAccessResult;
     try {
@@ -186,7 +231,10 @@ export async function oneshipDocumentRoutes(server: FastifyInstance) {
     const retentionExpiresAt = new Date();
     retentionExpiresAt.setFullYear(retentionExpiresAt.getFullYear() + 10);
 
-    // Store binary outside DB transaction
+    // Malware / active-content threat scan before processing
+    const scanResult = await scanDocumentBuffer(fileBuffer, filePart.filename || '', mimeType);
+
+    // Store binary outside DB transaction (retained for forensic review even if quarantined)
     await storageProvider.store(storageKey, fileBuffer, {
       'content-type': mimeType,
       'original-filename': safeFileName,
@@ -194,6 +242,114 @@ export async function oneshipDocumentRoutes(server: FastifyInstance) {
     });
 
     const uploadedBy = req.user?.sub ?? null;
+
+    if (!scanResult.clean) {
+      const quarantinedVersion = await server.prisma.$transaction(async (tx) => {
+        const attachment = await tx.attachment.create({
+          data: {
+            orgId: ownerOrgId,
+            entityType: 'shipment',
+            entityId: shipmentId,
+            fileName: safeFileName,
+            mimeType,
+            fileSize: fileBuffer.length,
+            storageKey,
+            storageBackend,
+            uploadedBy: uploadedBy ?? undefined,
+            description: `OneShip ${documentType} [QUARANTINED] | sha256:${sha256}`,
+            retentionExpiresAt,
+          },
+        });
+
+        let documentGroupId = rawGroupId || '';
+        if (!documentGroupId) {
+          const existingSlot = await tx.documentVersion.findFirst({
+            where: { orgId: ownerOrgId, shipmentId, documentType, isLatest: true },
+            orderBy: { version: 'desc' },
+            select: { documentGroupId: true },
+          });
+          documentGroupId = existingSlot?.documentGroupId || randomUUID();
+        }
+
+        const latestInGroup = await tx.documentVersion.findFirst({
+          where: { orgId: ownerOrgId, shipmentId, documentGroupId },
+          orderBy: { version: 'desc' },
+          select: { version: true },
+        });
+        const nextVersion = latestInGroup ? latestInGroup.version + 1 : 1;
+
+        // Do NOT overwrite existing isLatest version; persist as QUARANTINED with isLatest: false
+        const createdVersion = await tx.documentVersion.create({
+          data: {
+            orgId: ownerOrgId,
+            shipmentId,
+            attachmentId: attachment.id,
+            documentGroupId,
+            documentType,
+            version: nextVersion,
+            isLatest: false,
+            uploadedByOrgId: callerOrgId,
+            uploadedBy,
+            approvalStatus: 'QUARANTINED',
+          },
+        });
+
+        await tx.auditLog.create({
+          data: {
+            orgId: ownerOrgId,
+            entityType: 'document_version',
+            entityId: createdVersion.id,
+            action: 'document.quarantined',
+            description: `Quarantined ${documentType} v${createdVersion.version} (${safeFileName}): ${scanResult.threats.join(', ')}`,
+            userId: uploadedBy,
+            changes: {
+              shipmentId,
+              documentGroupId,
+              documentType,
+              version: createdVersion.version,
+              fileName: safeFileName,
+              scanner: scanResult.scanner,
+              threats: scanResult.threats,
+              uploadedByOrgId: callerOrgId,
+            } as Prisma.InputJsonValue,
+          },
+        });
+
+        await tx.shipmentEvent.create({
+          data: {
+            shipmentId,
+            eventType: 'oneship.document_quarantined',
+            description: `Document ${documentType} (${safeFileName}) quarantined by security scanner`,
+            source: 'system',
+            eventTime: new Date(),
+            rawPayload: {
+              documentVersionId: createdVersion.id,
+              documentGroupId,
+              documentType,
+              version: createdVersion.version,
+              fileName: safeFileName,
+              scanner: scanResult.scanner,
+              threats: scanResult.threats,
+              uploadedByOrgId: callerOrgId,
+              uploadedBy,
+            } as Prisma.InputJsonValue,
+          },
+        });
+
+        return createdVersion;
+      });
+
+      reply.code(422);
+      return {
+        data: {
+          quarantined: true,
+          documentVersionId: quarantinedVersion.id,
+          threats: scanResult.threats,
+        },
+        error: 'Document quarantined by security scanner',
+      };
+    }
+
     const correlationId = randomUUID();
 
     const { documentVersion, job } = await server.prisma.$transaction(async (tx) => {
@@ -495,7 +651,7 @@ export async function oneshipDocumentRoutes(server: FastifyInstance) {
   // POST /api/v1/oneship/documents/:docVersionId/verify
   server.post('/api/v1/oneship/documents/:docVersionId/verify', {
     schema: {
-      description: 'Approve or reject a OneShip document version and mark its extraction result as verified.',
+      description: 'Approve, reject, or request changes on a OneShip document version.',
       tags: ['OneShip Documents'],
       params: {
         type: 'object',
@@ -508,8 +664,9 @@ export async function oneshipDocumentRoutes(server: FastifyInstance) {
         type: 'object',
         required: ['status'],
         properties: {
-          status: { type: 'string', enum: ['APPROVED', 'REJECTED'] },
+          status: { type: 'string', enum: ['APPROVED', 'REJECTED', 'CHANGES_REQUESTED'] },
           notes: { type: 'string', maxLength: 2000 },
+          approvalDeadline: { type: 'string', maxLength: 64 },
         },
       },
     },
@@ -517,7 +674,33 @@ export async function oneshipDocumentRoutes(server: FastifyInstance) {
     const callerOrgId = req.orgId!;
     const actorId = req.user?.sub ?? null;
     const { docVersionId } = req.params as { docVersionId: string };
-    const { status, notes } = req.body as { status: 'APPROVED' | 'REJECTED'; notes?: string };
+    const { status, notes, approvalDeadline } = req.body as {
+      status: 'APPROVED' | 'REJECTED' | 'CHANGES_REQUESTED';
+      notes?: string;
+      approvalDeadline?: string;
+    };
+
+    const trimmedNotes = typeof notes === 'string' ? notes.trim() : '';
+    if ((status === 'REJECTED' || status === 'CHANGES_REQUESTED') && trimmedNotes.length < 5) {
+      reply.code(400);
+      return {
+        data: null,
+        error: `notes (at least 5 characters) is required when marking a document as ${status}`,
+      };
+    }
+
+    let normalizedDeadline: string | null = null;
+    if (approvalDeadline !== undefined && approvalDeadline.trim() !== '') {
+      const parsedMs = Date.parse(approvalDeadline.trim());
+      if (!Number.isFinite(parsedMs)) {
+        reply.code(400);
+        return {
+          data: null,
+          error: 'approvalDeadline must be a valid ISO-8601 date/datetime string',
+        };
+      }
+      normalizedDeadline = new Date(parsedMs).toISOString();
+    }
 
     const docVersion = await server.prisma.documentVersion.findFirst({
       where: {
@@ -549,7 +732,21 @@ export async function oneshipDocumentRoutes(server: FastifyInstance) {
       throw err;
     }
 
+    if (docVersion.approvalStatus === 'QUARANTINED') {
+      reply.code(400);
+      return { data: null, error: 'Cannot verify a quarantined document' };
+    }
+
     const now = new Date();
+    const isApproved = status === 'APPROVED';
+    const nextVerificationStatus = isApproved ? 'VERIFIED' : 'UNVERIFIED';
+    const eventAndAuditAction =
+      status === 'APPROVED'
+        ? 'oneship.document_verified'
+        : status === 'REJECTED'
+          ? 'oneship.document_rejected'
+          : 'oneship.document_changes_requested';
+
     const updatedVersion = await server.prisma.$transaction(async (tx) => {
       const updated = await tx.documentVersion.update({
         where: { id: docVersion.id, orgId: access.ownerOrgId },
@@ -565,11 +762,17 @@ export async function oneshipDocumentRoutes(server: FastifyInstance) {
 
       await tx.documentExtractionResult.updateMany({
         where: { orgId: access.ownerOrgId, documentVersionId: docVersion.id },
-        data: {
-          verificationStatus: 'VERIFIED',
-          verifiedBy: actorId,
-          verifiedAt: now,
-        },
+        data: isApproved
+          ? {
+              verificationStatus: 'VERIFIED',
+              verifiedBy: actorId,
+              verifiedAt: now,
+            }
+          : {
+              verificationStatus: 'UNVERIFIED',
+              verifiedBy: null,
+              verifiedAt: null,
+            },
       });
 
       await tx.auditLog.create({
@@ -577,15 +780,16 @@ export async function oneshipDocumentRoutes(server: FastifyInstance) {
           orgId: access.ownerOrgId,
           entityType: 'document_version',
           entityId: docVersion.id,
-          action: 'oneship.document_verified',
-          description: `Document ${docVersion.documentType} v${docVersion.version} marked ${status}${notes ? `: ${notes}` : ''}`,
+          action: eventAndAuditAction,
+          description: `Document ${docVersion.documentType} v${docVersion.version} marked ${status}${trimmedNotes ? `: ${trimmedNotes}` : ''}`,
           userId: actorId,
           changes: {
             shipmentId: docVersion.shipmentId,
             previousStatus: docVersion.approvalStatus,
             approvalStatus: status,
-            verificationStatus: 'VERIFIED',
-            notes: notes ?? null,
+            verificationStatus: nextVerificationStatus,
+            notes: trimmedNotes || null,
+            approvalDeadline: normalizedDeadline,
             verifiedByOrgId: callerOrgId,
           } as Prisma.InputJsonValue,
         },
@@ -594,8 +798,8 @@ export async function oneshipDocumentRoutes(server: FastifyInstance) {
       await tx.shipmentEvent.create({
         data: {
           shipmentId: docVersion.shipmentId,
-          eventType: 'oneship.document_verified',
-          description: `Document ${docVersion.documentType} v${docVersion.version} ${status.toLowerCase()}${notes ? ` (${notes})` : ''}`,
+          eventType: eventAndAuditAction,
+          description: `Document ${docVersion.documentType} v${docVersion.version} ${status.toLowerCase().replace('_', ' ')}${trimmedNotes ? ` (${trimmedNotes})` : ''}`,
           source: 'user',
           eventTime: now,
           rawPayload: {
@@ -603,17 +807,151 @@ export async function oneshipDocumentRoutes(server: FastifyInstance) {
             documentType: docVersion.documentType,
             version: docVersion.version,
             status,
-            notes: notes ?? null,
+            notes: trimmedNotes || null,
+            approvalDeadline: normalizedDeadline,
             verifiedBy: actorId,
             verifiedByOrgId: callerOrgId,
           } as Prisma.InputJsonValue,
         },
       });
 
+      // Notify users in the uploading organization about the approval decision
+      const uploaderOrgId = docVersion.uploadedByOrgId || access.ownerOrgId;
+      if (tx.user?.findMany && tx.notification?.create) {
+        const uploaderUsers = await tx.user.findMany({
+          where: { organizationId: uploaderOrgId, active: true },
+          select: { id: true },
+        });
+        const notifTitle = `Document ${docVersion.documentType} v${docVersion.version} ${status.replace('_', ' ')}`;
+        const notifBody = trimmedNotes
+          ? `${notifTitle}: ${trimmedNotes}`
+          : `${notifTitle} by reviewer.`;
+        for (const u of uploaderUsers) {
+          await tx.notification.create({
+            data: {
+              userId: u.id,
+              orgId: uploaderOrgId,
+              title: notifTitle,
+              body: notifBody,
+              category: 'shipment_update',
+              severity: isApproved ? 'success' : 'warning',
+              entityType: 'document_version',
+              entityId: docVersion.id,
+              actionUrl: `/oneship/shipments/${docVersion.shipmentId}`,
+              eventType: eventAndAuditAction,
+            },
+          });
+        }
+      }
+
       return updated;
     });
 
-    return { data: updatedVersion, error: null };
+    return {
+      data: {
+        ...updatedVersion,
+        notes: trimmedNotes || null,
+        approvalDeadline: normalizedDeadline,
+        verificationStatus: nextVerificationStatus,
+      },
+      error: null,
+    };
+  });
+
+  // GET /api/v1/oneship/shipments/:shipmentId/approval-matrix
+  server.get('/api/v1/oneship/shipments/:shipmentId/approval-matrix', {
+    schema: {
+      description: 'Return required reviewers per document type and current approval status for each latest document on a shipment.',
+      tags: ['OneShip Documents'],
+      params: {
+        type: 'object',
+        required: ['shipmentId'],
+        properties: {
+          shipmentId: { type: 'string', format: 'uuid' },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    const callerOrgId = req.orgId!;
+    const { shipmentId } = req.params as { shipmentId: string };
+
+    let access: ShipmentAccessResult;
+    try {
+      access = await assertShipmentAccess(server.prisma, {
+        shipmentId,
+        callerOrgId,
+        action: 'read',
+      });
+    } catch (err) {
+      if (err instanceof ShipmentAccessError) {
+        reply.code(err.statusCode);
+        return { data: null, error: err.message };
+      }
+      throw err;
+    }
+
+    const latestDocs = await server.prisma.documentVersion.findMany({
+      where: { orgId: access.ownerOrgId, shipmentId, isLatest: true },
+      include: {
+        attachment: { select: { fileName: true } },
+        extractionResults: {
+          orderBy: { createdAt: 'desc' },
+          take: 1,
+          select: { verificationStatus: true, verifiedBy: true, verifiedAt: true },
+        },
+      },
+      orderBy: [{ documentType: 'asc' }],
+    });
+
+    const docByType = new Map(latestDocs.map((d) => [d.documentType, d]));
+    const docTypes = Array.from(
+      new Set([
+        ...Object.keys(DEFAULT_APPROVAL_MATRIX_CONFIG),
+        ...latestDocs.map((d) => d.documentType),
+      ]),
+    );
+
+    const matrix = docTypes.map((documentType) => {
+      const config = DEFAULT_APPROVAL_MATRIX_CONFIG[documentType] ?? {
+        requiredReviewerRoles: ['OWNER', 'CUSTOMS_BROKER'],
+        minimumApprovals: 1,
+      };
+      const latest = docByType.get(documentType) ?? null;
+      const extraction = latest?.extractionResults?.[0] ?? null;
+
+      return {
+        documentType,
+        requiredReviewerRoles: [...config.requiredReviewerRoles],
+        minimumApprovals: config.minimumApprovals,
+        uploaded: Boolean(latest),
+        latestDocumentVersionId: latest?.id ?? null,
+        version: latest?.version ?? null,
+        fileName: latest?.attachment?.fileName ?? null,
+        approvalStatus: latest?.approvalStatus ?? 'MISSING',
+        approvedBy: latest?.approvedBy ?? null,
+        approvedAt: latest?.approvedAt ?? null,
+        verificationStatus: extraction?.verificationStatus ?? null,
+      };
+    });
+
+    const summary = {
+      totalRequiredTypes: Object.keys(DEFAULT_APPROVAL_MATRIX_CONFIG).length,
+      approvedCount: matrix.filter((m) => m.approvalStatus === 'APPROVED').length,
+      pendingCount: matrix.filter(
+        (m) => m.approvalStatus === 'UNVERIFIED' || m.approvalStatus === 'PENDING' || m.approvalStatus === 'MISSING',
+      ).length,
+      rejectedCount: matrix.filter((m) => m.approvalStatus === 'REJECTED').length,
+      changesRequestedCount: matrix.filter((m) => m.approvalStatus === 'CHANGES_REQUESTED').length,
+    };
+
+    return {
+      data: {
+        shipmentId,
+        matrix,
+        summary,
+      },
+      error: null,
+    };
   });
 
   // GET /api/v1/oneship/documents/:docVersionId/download
@@ -633,6 +971,31 @@ export async function oneshipDocumentRoutes(server: FastifyInstance) {
     const callerOrgId = req.orgId!;
     const actorId = req.user?.sub ?? null;
     const { docVersionId } = req.params as { docVersionId: string };
+
+    // Per-actor sliding-window rate limit
+    const rateKey = `document_download:${callerOrgId}:${actorId ?? 'anon'}`;
+    const rateLimit = checkAndRecordActorRateLimit(rateKey);
+    if (!rateLimit.allowed) {
+      await server.prisma.auditLog.create({
+        data: {
+          orgId: callerOrgId,
+          entityType: 'security',
+          entityId: actorId ?? callerOrgId,
+          action: 'security.rate_limit_exceeded',
+          description: `Rate limit exceeded on document download for ${docVersionId}`,
+          userId: actorId,
+          changes: {
+            route: 'GET /api/v1/oneship/documents/:docVersionId/download',
+            docVersionId,
+            limit: rateLimit.limit,
+            actorKey: rateKey,
+          } as Prisma.InputJsonValue,
+        },
+      });
+      reply.header('Retry-After', String(rateLimit.retryAfterSeconds));
+      reply.code(429);
+      return { data: null, error: 'Rate limit exceeded. Please retry later.' };
+    }
 
     const docVersion = await server.prisma.documentVersion.findFirst({
       where: {
@@ -665,6 +1028,11 @@ export async function oneshipDocumentRoutes(server: FastifyInstance) {
         return { data: null, error: err.message };
       }
       throw err;
+    }
+
+    if (docVersion.approvalStatus === 'QUARANTINED') {
+      reply.code(403);
+      return { data: null, error: 'Document is quarantined and cannot be downloaded' };
     }
 
     let fileBuffer: Buffer;

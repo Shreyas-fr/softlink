@@ -251,18 +251,24 @@ export async function oneshipWebhookPublicRoutes(server: FastifyInstance): Promi
         return { data: null, error: errorMessage };
       }
 
-      // 1c. HMAC-SHA256 webhook signature verification
+      // 1c. HMAC-SHA256 webhook signature verification (supports dual-key rotation)
       const hmacSecret = process.env.ONESHIP_WEBHOOK_HMAC_SECRET?.trim() || '';
+      const previousHmacSecret = process.env.ONESHIP_WEBHOOK_HMAC_SECRET_PREVIOUS?.trim() || '';
       const signatureHeader = extractWebhookSignatureHeader(req.headers as Record<string, unknown>);
-      if (hmacSecret || signatureHeader) {
+      if (hmacSecret || previousHmacSecret || signatureHeader) {
         const rawBodyString =
           (req as unknown as { rawWebhookBody?: string }).rawWebhookBody ??
           (typeof rawBody === 'string' ? rawBody : JSON.stringify(rawBody ?? {}));
 
-        const signatureValid =
+        const primaryValid =
           Boolean(hmacSecret) &&
           Boolean(signatureHeader) &&
           verifyWebhookHmacSignature(rawBodyString, signatureHeader!, hmacSecret);
+        const previousValid =
+          Boolean(previousHmacSecret) &&
+          Boolean(signatureHeader) &&
+          verifyWebhookHmacSignature(rawBodyString, signatureHeader!, previousHmacSecret);
+        const signatureValid = primaryValid || previousValid;
 
         if (!signatureValid) {
           const errorMessage = 'Invalid or missing X-Webhook-Signature';

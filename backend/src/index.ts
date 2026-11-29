@@ -64,6 +64,22 @@ async function start() {
     origin: process.env.NODE_ENV === 'production' ? allowedOrigins : true,
     credentials: true,
   });
+
+  // Global security headers on API responses (skip Swagger /docs UI)
+  server.addHook('onSend', async (req, reply, payload) => {
+    const url = req.url || '';
+    if (!url.startsWith('/docs')) {
+      reply.header('X-Content-Type-Options', 'nosniff');
+      reply.header('X-Frame-Options', 'DENY');
+      reply.header('Referrer-Policy', 'no-referrer');
+      reply.header('Permissions-Policy', 'geolocation=(), microphone=(), camera=()');
+      if (url.startsWith('/api/')) {
+        reply.header('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
+      }
+    }
+    return payload;
+  });
+
   // After CORS, so forwarded responses still carry the CORS headers.
   await server.register(multipart, { limits: { fileSize: 50 * 1024 * 1024 } });
   await server.register(swagger, {
