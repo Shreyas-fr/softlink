@@ -50,6 +50,7 @@ import {
   Search,
   Settings as SettingsIcon,
   Shield,
+  ShieldCheck,
   SlidersHorizontal,
   StickyNote,
   Sun,
@@ -153,6 +154,7 @@ const APPS: AppDef[] = [
         { to: '/devices', icon: Locate, label: 'Devices' },
         { to: '/cutoff-monitor', icon: AlarmClock, label: 'Cutoff At Risk' },
         { to: '/oneship/integrations', icon: Webhook, label: 'OneShip Integrations' },
+        { to: '/oneship/security', icon: ShieldCheck, label: 'Security & Audit' },
       ]},
       { title: 'Returns', items: [
         { to: '/returns', icon: Undo2, label: 'Returns / RMA' },
@@ -257,6 +259,7 @@ const APPS: AppDef[] = [
         { to: '/integrations/edi/import', icon: Upload, label: 'EDI Import' },
         { to: '/integrations/carrier-tracking', icon: Locate, label: 'Carrier Tracking' },
         { to: '/oneship/integrations', icon: Webhook, label: 'OneShip Integrations' },
+        { to: '/oneship/security', icon: ShieldCheck, label: 'Security & Audit' },
       ]},
     ],
   },

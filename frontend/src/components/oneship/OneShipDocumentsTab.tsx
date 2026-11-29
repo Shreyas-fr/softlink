@@ -1,12 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowRight,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   Clock,
   Download,
   FileText,
+  Fingerprint,
+  GitCompare,
   Loader2,
   RefreshCw,
   ShieldCheck,
@@ -47,15 +50,43 @@ import {
 } from '@/components/ui/dialog';
 import {
   ONESHIP_DOCUMENT_TYPE_OPTIONS,
+  OneShipDocumentDiff,
+  OneShipDocumentDiffField,
   OneShipDocumentType,
   OneShipDocumentVersion,
   approvalStatusVariant,
+  diffChangeTypeVariant,
   formatDocumentType,
   formatFieldValue,
   formatFileSize,
   formatTimestamp,
   jobStatusVariant,
 } from './types';
+
+function normalizeDiffPayload(
+  diff: OneShipDocumentDiff,
+  fallbackFrom: number,
+  fallbackTo: number,
+): {
+  fromVersion: number;
+  toVersion: number;
+  fields: OneShipDocumentDiffField[];
+  resolvedDiscrepanciesCount: number;
+} {
+  const fromVersion = diff.fromVersion ?? diff.from ?? fallbackFrom;
+  const toVersion = diff.toVersion ?? diff.to ?? fallbackTo;
+  const fields = diff.changes ?? diff.changedFields ?? diff.diffs ?? [];
+  const resolvedDiscrepanciesCount =
+    typeof diff.resolvedDiscrepanciesCount === 'number'
+      ? diff.resolvedDiscrepanciesCount
+      : typeof diff.resolvedDiscrepancies === 'number'
+        ? diff.resolvedDiscrepancies
+        : Array.isArray(diff.resolvedDiscrepancies)
+          ? diff.resolvedDiscrepancies.length
+          : (diff.summary?.resolvedDiscrepanciesCount ?? 0);
+
+  return { fromVersion, toVersion, fields, resolvedDiscrepanciesCount };
+}
 
 interface OneShipDocumentsTabProps {
   shipmentId: string;
@@ -110,6 +141,12 @@ export function OneShipDocumentsTab({
 
   // Expanded extraction views (default: expand latest versions)
   const [expandedIds, setExpandedIds] = useState<Set<string>>(new Set());
+
+  // Version diff collapsible panels keyed by documentGroupId
+  const [openDiffGroups, setOpenDiffGroups] = useState<Set<string>>(new Set());
+  const [diffByGroupId, setDiffByGroupId] = useState<Record<string, OneShipDocumentDiff>>({});
+  const [diffLoadingByGroupId, setDiffLoadingByGroupId] = useState<Record<string, boolean>>({});
+  const [diffErrorByGroupId, setDiffErrorByGroupId] = useState<Record<string, string | null>>({});
 
   // Verification & download busy state
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
@@ -353,6 +390,46 @@ export function OneShipDocumentsTab({
     });
   };
 
+  const fetchGroupDiff = useCallback(
+    async (groupId: string) => {
+      setDiffLoadingByGroupId((prev) => ({ ...prev, [groupId]: true }));
+      setDiffErrorByGroupId((prev) => ({ ...prev, [groupId]: null }));
+      try {
+        const res = await fetch(
+          `${API_URL}/api/v1/oneship/shipments/${shipmentId}/documents/${groupId}/diff`,
+        );
+        const json = await res.json();
+        if (!res.ok || json.error) {
+          throw new Error(json.error || 'Failed to compare document versions');
+        }
+        setDiffByGroupId((prev) => ({
+          ...prev,
+          [groupId]: (json.data ?? json) as OneShipDocumentDiff,
+        }));
+      } catch (err: any) {
+        const msg = err?.message || 'Failed to compare document versions';
+        setDiffErrorByGroupId((prev) => ({ ...prev, [groupId]: msg }));
+        toast.error(msg);
+      } finally {
+        setDiffLoadingByGroupId((prev) => ({ ...prev, [groupId]: false }));
+      }
+    },
+    [shipmentId],
+  );
+
+  const handleToggleGroupDiff = (groupId: string) => {
+    const isCurrentlyOpen = openDiffGroups.has(groupId);
+    setOpenDiffGroups((prev) => {
+      const next = new Set(prev);
+      if (next.has(groupId)) next.delete(groupId);
+      else next.add(groupId);
+      return next;
+    });
+    if (!isCurrentlyOpen && !diffByGroupId[groupId] && !diffLoadingByGroupId[groupId]) {
+      void fetchGroupDiff(groupId);
+    }
+  };
+
   // Group documents by documentGroupId so v1/v2 versions appear together cleanly
   const groupedDocs = useMemo(() => {
     const groups = new Map<string, OneShipDocumentVersion[]>();
@@ -483,7 +560,20 @@ export function OneShipDocumentsTab({
         </Card>
       ) : (
         <div className="space-y-4">
-          {groupedDocs.map((group) => (
+          {groupedDocs.map((group) => {
+            const isDiffOpen = openDiffGroups.has(group.groupId);
+            const rawDiff = diffByGroupId[group.groupId];
+            const isDiffLoading = Boolean(diffLoadingByGroupId[group.groupId]);
+            const diffError = diffErrorByGroupId[group.groupId];
+            const normalizedDiff = rawDiff
+              ? normalizeDiffPayload(
+                  rawDiff,
+                  group.versions[1]?.version ?? 1,
+                  group.latestVersion,
+                )
+              : null;
+
+            return (
             <Card key={group.groupId}>
               <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 pb-3">
                 <div className="flex items-center gap-2">
@@ -493,25 +583,159 @@ export function OneShipDocumentsTab({
                     {group.versions.length} version{group.versions.length === 1 ? '' : 's'}
                   </Badge>
                 </div>
-                {canUpload && (
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={() => {
-                      setVersionDialogTarget({
-                        documentGroupId: group.groupId,
-                        documentType: group.documentType,
-                        currentVersion: group.latestVersion,
-                      });
-                      setVersionFile(null);
-                    }}
-                  >
-                    <Upload className="h-3.5 w-3.5" />
-                    Upload New Version
-                  </Button>
-                )}
+                <div className="flex flex-wrap items-center gap-2">
+                  {group.versions.length >= 2 && (
+                    <Button
+                      variant={isDiffOpen ? 'secondary' : 'outline'}
+                      size="sm"
+                      onClick={() => handleToggleGroupDiff(group.groupId)}
+                    >
+                      <GitCompare className="h-3.5 w-3.5" />
+                      Compare Versions
+                      {isDiffOpen ? (
+                        <ChevronUp className="h-3.5 w-3.5" />
+                      ) : (
+                        <ChevronDown className="h-3.5 w-3.5" />
+                      )}
+                    </Button>
+                  )}
+                  {canUpload && (
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => {
+                        setVersionDialogTarget({
+                          documentGroupId: group.groupId,
+                          documentType: group.documentType,
+                          currentVersion: group.latestVersion,
+                        });
+                        setVersionFile(null);
+                      }}
+                    >
+                      <Upload className="h-3.5 w-3.5" />
+                      Upload New Version
+                    </Button>
+                  )}
+                </div>
               </CardHeader>
               <CardContent className="space-y-3">
+                {group.versions.length >= 2 && isDiffOpen && (
+                  <div className="rounded-lg border border-border bg-muted/30 p-3.5 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <GitCompare className="h-4 w-4 text-primary" />
+                        <span className="text-sm font-semibold">
+                          Version Diff:{' '}
+                          <span className="font-mono">
+                            v{normalizedDiff?.fromVersion ?? group.versions[1]?.version ?? 1}
+                          </span>{' '}
+                          <ArrowRight className="inline h-3.5 w-3.5 text-muted-foreground" />{' '}
+                          <span className="font-mono">
+                            v{normalizedDiff?.toVersion ?? group.latestVersion}
+                          </span>
+                        </span>
+                        {normalizedDiff && (
+                          <>
+                            <Badge variant="outline" className="text-xs">
+                              {normalizedDiff.fields.length} changed field
+                              {normalizedDiff.fields.length === 1 ? '' : 's'}
+                            </Badge>
+                            <Badge
+                              variant={
+                                normalizedDiff.resolvedDiscrepanciesCount > 0 ? 'success' : 'muted'
+                              }
+                              className="gap-1 text-xs"
+                            >
+                              <CheckCircle2 className="h-3 w-3" />
+                              {normalizedDiff.resolvedDiscrepanciesCount} discrepanc
+                              {normalizedDiff.resolvedDiscrepanciesCount === 1 ? 'y' : 'ies'}{' '}
+                              resolved
+                            </Badge>
+                          </>
+                        )}
+                      </div>
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        disabled={isDiffLoading}
+                        onClick={() => fetchGroupDiff(group.groupId)}
+                      >
+                        <RefreshCw
+                          className={`h-3.5 w-3.5 ${isDiffLoading ? 'animate-spin' : ''}`}
+                        />
+                        Refresh Diff
+                      </Button>
+                    </div>
+
+                    {isDiffLoading ? (
+                      <div className="flex items-center justify-center gap-2 py-6 text-xs text-muted-foreground">
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                        <span>Comparing document versions…</span>
+                      </div>
+                    ) : diffError ? (
+                      <div className="flex items-center gap-2 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+                        <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                        <span>{diffError}</span>
+                      </div>
+                    ) : normalizedDiff && normalizedDiff.fields.length === 0 ? (
+                      <p className="py-3 text-center text-xs text-muted-foreground">
+                        No extracted field differences detected between v{normalizedDiff.fromVersion}{' '}
+                        and v{normalizedDiff.toVersion}.
+                      </p>
+                    ) : normalizedDiff ? (
+                      <div className="overflow-x-auto rounded-md border border-border bg-card">
+                        <Table>
+                          <TableHeader>
+                            <TableRow>
+                              <TableHead className="w-[200px]">Field</TableHead>
+                              <TableHead>
+                                Previous (v{normalizedDiff.fromVersion})
+                              </TableHead>
+                              <TableHead>
+                                Current (v{normalizedDiff.toVersion})
+                              </TableHead>
+                              <TableHead className="w-[130px]">Change</TableHead>
+                            </TableRow>
+                          </TableHeader>
+                          <TableBody>
+                            {normalizedDiff.fields.map((row) => (
+                              <TableRow key={row.fieldName}>
+                                <TableCell className="font-mono text-xs font-medium">
+                                  {row.fieldName}
+                                </TableCell>
+                                <TableCell className="font-mono text-xs text-muted-foreground">
+                                  <span
+                                    className={
+                                      row.changeType?.toUpperCase() === 'REMOVED' ||
+                                      row.changeType?.toUpperCase() === 'MODIFIED' ||
+                                      row.changeType?.toUpperCase() === 'CHANGED'
+                                        ? 'line-through opacity-80'
+                                        : ''
+                                    }
+                                  >
+                                    {formatFieldValue(row.previousValue)}
+                                  </span>
+                                </TableCell>
+                                <TableCell className="font-mono text-xs font-medium text-foreground">
+                                  {formatFieldValue(row.currentValue)}
+                                </TableCell>
+                                <TableCell>
+                                  <Badge
+                                    variant={diffChangeTypeVariant(row.changeType)}
+                                    className="text-xs uppercase"
+                                  >
+                                    {row.changeType}
+                                  </Badge>
+                                </TableCell>
+                              </TableRow>
+                            ))}
+                          </TableBody>
+                        </Table>
+                      </div>
+                    ) : null}
+                  </div>
+                )}
+
                 {group.versions.map((doc) => {
                   const isExpanded = expandedIds.has(doc.id);
                   const extraction = doc.extractionResult;
@@ -524,6 +748,7 @@ export function OneShipDocumentsTab({
                     doc.approvalStatus === 'APPROVED' ||
                     extraction?.verificationStatus === 'VERIFIED';
                   const verifiedByLabel = extraction?.verifiedBy || doc.approvedBy;
+                  const sha256 = doc.sha256 || doc.attachment?.sha256 || null;
 
                   return (
                     <div
@@ -544,6 +769,16 @@ export function OneShipDocumentsTab({
                               ({formatFileSize(doc.attachment.fileSize)})
                             </span>
                           ) : null}
+                          {sha256 && (
+                            <Badge
+                              variant="outline"
+                              className="gap-1 font-mono text-[11px] font-normal text-muted-foreground"
+                              title={`SHA-256: ${sha256}`}
+                            >
+                              <Fingerprint className="h-3 w-3 opacity-70" />
+                              SHA-256: {sha256.slice(0, 12)}…
+                            </Badge>
+                          )}
                           {!isApprovedAndVerified && (
                             <Badge variant={approvalStatusVariant(doc.approvalStatus)}>
                               {doc.approvalStatus === 'UNVERIFIED'
@@ -785,7 +1020,8 @@ export function OneShipDocumentsTab({
                 })}
               </CardContent>
             </Card>
-          ))}
+            );
+          })}
         </div>
       )}
 

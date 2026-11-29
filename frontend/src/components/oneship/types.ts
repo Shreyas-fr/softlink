@@ -70,6 +70,7 @@ export interface OneShipAttachment {
   fileName: string;
   mimeType: string;
   fileSize: number;
+  sha256?: string | null;
   createdAt?: string;
 }
 
@@ -85,10 +86,55 @@ export interface OneShipDocumentVersion {
   approvedAt?: string | null;
   uploadedByOrgId?: string | null;
   uploadedBy?: string | null;
+  sha256?: string | null;
   createdAt: string;
   attachment?: OneShipAttachment | null;
   job?: OneShipProcessingJob | null;
   extractionResult?: OneShipExtractionResult | null;
+}
+
+export interface OneShipDocumentDiffField {
+  fieldName: string;
+  previousValue?: unknown;
+  currentValue?: unknown;
+  changeType: 'ADDED' | 'REMOVED' | 'MODIFIED' | 'CHANGED' | 'UNCHANGED' | string;
+  previousConfidence?: number | null;
+  currentConfidence?: number | null;
+}
+
+export interface OneShipDocumentDiff {
+  documentGroupId?: string;
+  documentType?: string;
+  fromVersion?: number;
+  toVersion?: number;
+  from?: number;
+  to?: number;
+  fromSha256?: string | null;
+  toSha256?: string | null;
+  changes?: OneShipDocumentDiffField[];
+  changedFields?: OneShipDocumentDiffField[];
+  diffs?: OneShipDocumentDiffField[];
+  resolvedDiscrepanciesCount?: number;
+  resolvedDiscrepancies?: number | Array<unknown>;
+  summary?: {
+    changedCount?: number;
+    addedCount?: number;
+    removedCount?: number;
+    modifiedCount?: number;
+    resolvedDiscrepanciesCount?: number;
+  };
+}
+
+export interface OneShipDiscrepancyComment {
+  id: string;
+  discrepancyId?: string;
+  authorId?: string | null;
+  authorName?: string | null;
+  authorEmail?: string | null;
+  authorRole?: string | null;
+  orgId?: string | null;
+  body: string;
+  createdAt: string;
 }
 
 export interface OneShipCorrectionTask {
@@ -120,7 +166,81 @@ export interface OneShipDiscrepancy {
   correctionTask?: OneShipCorrectionTask | null;
   resolvedBy?: string | null;
   resolvedAt?: string | null;
+  commentCount?: number;
+  _count?: {
+    comments?: number;
+  };
   createdAt: string;
+}
+
+export interface OneShipSecurityAuditLog {
+  id: string;
+  action: string;
+  entityType?: string | null;
+  entityId?: string | null;
+  actorId?: string | null;
+  actorName?: string | null;
+  actorEmail?: string | null;
+  description?: string | null;
+  createdAt: string;
+  timestamp?: string;
+}
+
+export interface OneShipRejectedWebhook {
+  id: string;
+  source: string;
+  externalShipmentId?: string | null;
+  externalRef?: string | null;
+  eventType?: string | null;
+  status: string;
+  errorMessage?: string | null;
+  receivedAt?: string;
+  createdAt?: string;
+}
+
+export interface OneShipPartnerAccessGrant {
+  id: string;
+  shipmentId?: string;
+  shipmentReference?: string | null;
+  partnerOrgId: string;
+  partnerOrgName?: string | null;
+  partnerRole: OneShipPartnerRole | string;
+  status: 'ACCEPTED' | 'INVITED' | 'REVOKED' | string;
+  invitedEmail?: string | null;
+  acceptedAt?: string | null;
+  createdAt?: string;
+}
+
+export interface OneShipSecurityKpis {
+  documentDownloads?: number;
+  partnerChanges?: number;
+  rejectedWebhooks?: number;
+  activeApiKeys?: number;
+  verifiedDocs?: number;
+  unverifiedDocs?: number;
+  verifiedDocumentCount?: number;
+  unverifiedDocumentCount?: number;
+}
+
+export interface OneShipSecurityOverview {
+  status?: 'HEALTHY' | 'ATTENTION' | 'WARNING' | string;
+  healthStatus?: 'HEALTHY' | 'ATTENTION' | 'WARNING' | string;
+  kpis?: OneShipSecurityKpis;
+  summary?: OneShipSecurityKpis;
+  metrics?: OneShipSecurityKpis;
+  documentDownloads?: number;
+  partnerChanges?: number;
+  rejectedWebhooks?: number;
+  activeApiKeys?: number;
+  verifiedDocs?: number;
+  unverifiedDocs?: number;
+  recentAuditLogs?: OneShipSecurityAuditLog[];
+  auditLogs?: OneShipSecurityAuditLog[];
+  auditTrail?: OneShipSecurityAuditLog[];
+  rejectedWebhookAttempts?: OneShipRejectedWebhook[];
+  rejectedWebhookEvents?: OneShipRejectedWebhook[];
+  partnerAccessGrants?: OneShipPartnerAccessGrant[];
+  partnerGrants?: OneShipPartnerAccessGrant[];
 }
 
 export interface OneShipTimelineEvent {
@@ -357,6 +477,60 @@ export function discrepancyStatusVariant(status?: string | null): BadgeTone {
     default:
       return 'muted';
   }
+}
+
+export function diffChangeTypeVariant(changeType?: string | null): BadgeTone {
+  switch (changeType?.toUpperCase()) {
+    case 'ADDED':
+      return 'success';
+    case 'REMOVED':
+      return 'destructive';
+    case 'MODIFIED':
+    case 'CHANGED':
+      return 'warning';
+    default:
+      return 'muted';
+  }
+}
+
+export function partnerStatusVariant(status?: string | null): BadgeTone {
+  switch (status?.toUpperCase()) {
+    case 'ACCEPTED':
+      return 'success';
+    case 'INVITED':
+      return 'warning';
+    case 'REVOKED':
+      return 'destructive';
+    default:
+      return 'muted';
+  }
+}
+
+export function auditActionVariant(action?: string | null): BadgeTone {
+  const normalized = action?.toUpperCase() || '';
+  if (
+    normalized.includes('REJECT') ||
+    normalized.includes('REVOKE') ||
+    normalized.includes('FAIL') ||
+    normalized.includes('DENIED')
+  ) {
+    return 'destructive';
+  }
+  if (
+    normalized.includes('APPROV') ||
+    normalized.includes('VERIF') ||
+    normalized.includes('ACCEPT') ||
+    normalized.includes('RESOLV')
+  ) {
+    return 'success';
+  }
+  if (normalized.includes('INVITE') || normalized.includes('WARN') || normalized.includes('DISCREPANCY')) {
+    return 'warning';
+  }
+  if (normalized.includes('DOWNLOAD') || normalized.includes('UPLOAD') || normalized.includes('COMMENT')) {
+    return 'info';
+  }
+  return 'secondary';
 }
 
 export function formatFieldValue(val: unknown): string {

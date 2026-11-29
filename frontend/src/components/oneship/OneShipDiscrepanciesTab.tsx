@@ -3,10 +3,14 @@ import { Link } from 'react-router-dom';
 import {
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   ExternalLink,
   GitCompare,
   Loader2,
+  MessageSquare,
   RefreshCw,
+  Send,
   ShieldAlert,
   XCircle,
 } from 'lucide-react';
@@ -28,6 +32,7 @@ import {
 } from '@/components/ui/dialog';
 import {
   OneShipDiscrepancy,
+  OneShipDiscrepancyComment,
   discrepancyStatusVariant,
   formatFieldValue,
   formatTimestamp,
@@ -65,6 +70,14 @@ export function OneShipDiscrepanciesTab({
   } | null>(null);
   const [resolutionNotes, setResolutionNotes] = useState('');
   const [submitting, setSubmitting] = useState(false);
+
+  // Discussion Room state keyed by discrepancy ID
+  const [openDiscussions, setOpenDiscussions] = useState<Set<string>>(new Set());
+  const [commentsById, setCommentsById] = useState<Record<string, OneShipDiscrepancyComment[]>>({});
+  const [commentsLoadingById, setCommentsLoadingById] = useState<Record<string, boolean>>({});
+  const [commentsErrorById, setCommentsErrorById] = useState<Record<string, string | null>>({});
+  const [commentDraftById, setCommentDraftById] = useState<Record<string, string>>({});
+  const [postingCommentById, setPostingCommentById] = useState<Record<string, boolean>>({});
 
   const loadDiscrepancies = useCallback(
     async (showSpinner = false) => {
@@ -155,6 +168,82 @@ export function OneShipDiscrepanciesTab({
     }
   };
 
+  const loadComments = useCallback(async (discrepancyId: string) => {
+    setCommentsLoadingById((prev) => ({ ...prev, [discrepancyId]: true }));
+    setCommentsErrorById((prev) => ({ ...prev, [discrepancyId]: null }));
+    try {
+      const res = await fetch(`${API_URL}/api/v1/oneship/discrepancies/${discrepancyId}/comments`);
+      const json = await res.json();
+      if (!res.ok || json.error) {
+        throw new Error(json.error || 'Failed to load discussion comments');
+      }
+      const rows: OneShipDiscrepancyComment[] = Array.isArray(json.data)
+        ? json.data
+        : Array.isArray(json)
+          ? json
+          : [];
+      const chronological = [...rows].sort(
+        (a, b) => Date.parse(a.createdAt || '') - Date.parse(b.createdAt || ''),
+      );
+      setCommentsById((prev) => ({ ...prev, [discrepancyId]: chronological }));
+    } catch (err: any) {
+      setCommentsErrorById((prev) => ({
+        ...prev,
+        [discrepancyId]: err?.message || 'Failed to load discussion comments',
+      }));
+    } finally {
+      setCommentsLoadingById((prev) => ({ ...prev, [discrepancyId]: false }));
+    }
+  }, []);
+
+  const toggleDiscussion = (discrepancyId: string) => {
+    const isCurrentlyOpen = openDiscussions.has(discrepancyId);
+    setOpenDiscussions((prev) => {
+      const next = new Set(prev);
+      if (next.has(discrepancyId)) next.delete(discrepancyId);
+      else next.add(discrepancyId);
+      return next;
+    });
+    if (!isCurrentlyOpen && !commentsById[discrepancyId] && !commentsLoadingById[discrepancyId]) {
+      void loadComments(discrepancyId);
+    }
+  };
+
+  const handlePostComment = async (discrepancyId: string, e: React.FormEvent) => {
+    e.preventDefault();
+    const body = (commentDraftById[discrepancyId] || '').trim();
+    if (!body) return;
+
+    setPostingCommentById((prev) => ({ ...prev, [discrepancyId]: true }));
+    try {
+      const res = await fetch(`${API_URL}/api/v1/oneship/discrepancies/${discrepancyId}/comments`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ body }),
+      });
+      const json = await res.json();
+      if (!res.ok || json.error) {
+        throw new Error(json.error || 'Failed to post comment');
+      }
+      const created: OneShipDiscrepancyComment | undefined = json.data;
+      if (created && created.id) {
+        setCommentsById((prev) => {
+          const existing = prev[discrepancyId] || [];
+          if (existing.some((c) => c.id === created.id)) return prev;
+          return { ...prev, [discrepancyId]: [...existing, created] };
+        });
+      } else {
+        await loadComments(discrepancyId);
+      }
+      setCommentDraftById((prev) => ({ ...prev, [discrepancyId]: '' }));
+      toast.success('Comment posted');
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to post comment');
+    } finally {
+      setPostingCommentById((prev) => ({ ...prev, [discrepancyId]: false }));
+    }
+  };
+
   const openCount = discrepancies.filter((d) => d.reviewStatus === 'OPEN').length;
 
   return (
@@ -222,6 +311,16 @@ export function OneShipDiscrepanciesTab({
           {discrepancies.map((d) => {
             const docCount = Array.isArray(d.documentIds) ? d.documentIds.length : 0;
             const isActionable = d.reviewStatus === 'OPEN' || d.reviewStatus === 'ACKNOWLEDGED';
+            const isDiscussionOpen = openDiscussions.has(d.id);
+            const comments = commentsById[d.id];
+            const commentsLoading = Boolean(commentsLoadingById[d.id]);
+            const commentsError = commentsErrorById[d.id];
+            const commentCount =
+              comments !== undefined
+                ? comments.length
+                : (d.commentCount ?? d._count?.comments);
+            const draft = commentDraftById[d.id] || '';
+            const posting = Boolean(postingCommentById[d.id]);
 
             return (
               <Card key={d.id}>
@@ -318,36 +417,156 @@ export function OneShipDiscrepanciesTab({
                       )}
                     </div>
 
-                    {canResolve && isActionable && (
-                      <div className="flex flex-wrap items-center gap-2">
-                        {d.reviewStatus === 'OPEN' && (
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        size="sm"
+                        variant={isDiscussionOpen ? 'secondary' : 'outline'}
+                        onClick={() => toggleDiscussion(d.id)}
+                      >
+                        <MessageSquare className="h-3.5 w-3.5" />
+                        Discussion
+                        {typeof commentCount === 'number' && (
+                          <Badge variant="muted" className="ml-0.5 px-1.5 py-0 text-[10px]">
+                            {commentCount}
+                          </Badge>
+                        )}
+                        {isDiscussionOpen ? (
+                          <ChevronUp className="h-3.5 w-3.5" />
+                        ) : (
+                          <ChevronDown className="h-3.5 w-3.5" />
+                        )}
+                      </Button>
+
+                      {canResolve && isActionable && (
+                        <>
+                          {d.reviewStatus === 'OPEN' && (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              onClick={() => openResolutionDialog(d, 'ACKNOWLEDGED')}
+                            >
+                              Acknowledge
+                            </Button>
+                          )}
                           <Button
                             size="sm"
                             variant="outline"
-                            onClick={() => openResolutionDialog(d, 'ACKNOWLEDGED')}
+                            onClick={() => openResolutionDialog(d, 'CORRECTED')}
                           >
-                            Acknowledge
+                            <CheckCircle2 className="h-3.5 w-3.5 text-success" />
+                            Mark Corrected
                           </Button>
-                        )}
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            onClick={() => openResolutionDialog(d, 'DISMISSED')}
+                          >
+                            <XCircle className="h-3.5 w-3.5 text-muted-foreground" />
+                            Dismiss
+                          </Button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+
+                  {isDiscussionOpen && (
+                    <div className="space-y-3 rounded-lg border border-border bg-muted/20 p-3">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                          <MessageSquare className="h-3.5 w-3.5 text-primary" />
+                          Discrepancy Discussion
+                        </div>
                         <Button
-                          size="sm"
-                          variant="outline"
-                          onClick={() => openResolutionDialog(d, 'CORRECTED')}
-                        >
-                          <CheckCircle2 className="h-3.5 w-3.5 text-success" />
-                          Mark Corrected
-                        </Button>
-                        <Button
-                          size="sm"
+                          type="button"
                           variant="ghost"
-                          onClick={() => openResolutionDialog(d, 'DISMISSED')}
+                          size="sm"
+                          className="h-6 px-2 text-xs"
+                          disabled={commentsLoading}
+                          onClick={() => loadComments(d.id)}
                         >
-                          <XCircle className="h-3.5 w-3.5 text-muted-foreground" />
-                          Dismiss
+                          <RefreshCw
+                            className={`h-3 w-3 ${commentsLoading ? 'animate-spin' : ''}`}
+                          />
+                          Refresh
                         </Button>
                       </div>
-                    )}
-                  </div>
+
+                      {commentsLoading && !comments ? (
+                        <div className="flex items-center justify-center gap-2 py-4 text-xs text-muted-foreground">
+                          <Loader2 className="h-4 w-4 animate-spin" />
+                          <span>Loading discussion...</span>
+                        </div>
+                      ) : commentsError ? (
+                        <div className="flex items-center gap-2 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+                          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                          <span>{commentsError}</span>
+                        </div>
+                      ) : !comments || comments.length === 0 ? (
+                        <p className="py-2 text-center text-xs text-muted-foreground">
+                          No comments yet. Start the discussion below.
+                        </p>
+                      ) : (
+                        <div className="space-y-2">
+                          {comments.map((c) => (
+                            <div
+                              key={c.id}
+                              className="rounded-md border border-border bg-card px-3 py-2 text-sm"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                                <div className="flex items-center gap-2">
+                                  <span className="font-semibold text-foreground">
+                                    {c.authorName || c.authorEmail || 'Team Member'}
+                                  </span>
+                                  {c.authorRole && (
+                                    <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
+                                      {c.authorRole.replace(/_/g, ' ')}
+                                    </Badge>
+                                  )}
+                                </div>
+                                <span className="text-muted-foreground">
+                                  {formatTimestamp(c.createdAt)}
+                                </span>
+                              </div>
+                              <p className="mt-1 whitespace-pre-wrap text-sm text-foreground">
+                                {c.body}
+                              </p>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      <form
+                        onSubmit={(e) => handlePostComment(d.id, e)}
+                        className="flex items-center gap-2 pt-1"
+                      >
+                        <Input
+                          value={draft}
+                          onChange={(e) =>
+                            setCommentDraftById((prev) => ({
+                              ...prev,
+                              [d.id]: e.target.value,
+                            }))
+                          }
+                          placeholder="Write a reply on this discrepancy..."
+                          disabled={posting}
+                          className="h-9 text-sm"
+                        />
+                        <Button
+                          type="submit"
+                          size="sm"
+                          disabled={posting || !draft.trim()}
+                          className="shrink-0"
+                        >
+                          {posting ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Send className="h-3.5 w-3.5" />
+                          )}
+                          Post
+                        </Button>
+                      </form>
+                    </div>
+                  )}
                 </CardContent>
               </Card>
             );
