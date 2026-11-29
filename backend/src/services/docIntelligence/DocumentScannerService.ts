@@ -75,7 +75,12 @@ function scanWithClamAv(
         finish({ threats: [`ClamAV:${signature}`], scanned: true });
         return;
       }
-      finish({ threats: [], scanned: true });
+      if (/\bOK$/i.test(response)) {
+        finish({ threats: [], scanned: true });
+        return;
+      }
+      // Empty or malformed ClamAV response (e.g. abrupt socket close / daemon crash) -> treat as unscanned (fail-closed)
+      finish({ threats: [], scanned: false });
     });
   });
 }

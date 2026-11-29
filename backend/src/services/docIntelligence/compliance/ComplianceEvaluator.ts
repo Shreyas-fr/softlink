@@ -126,10 +126,17 @@ function isDocVerified(doc: ComplianceDocumentEvidenceInput): boolean {
   return vs === 'VERIFIED' || ap === 'APPROVED';
 }
 
+function unwrapFieldValue(raw: unknown): unknown {
+  if (raw && typeof raw === 'object' && 'value' in (raw as Record<string, unknown>)) {
+    return (raw as Record<string, unknown>).value;
+  }
+  return raw;
+}
+
 function extractString(fields: Record<string, unknown> | null | undefined, keys: string[]): string | null {
   if (!fields) return null;
   for (const k of keys) {
-    const val = fields[k];
+    const val = unwrapFieldValue(fields[k]);
     if (typeof val === 'string' && val.trim().length > 0) return val.trim();
     if (typeof val === 'number' && Number.isFinite(val)) return String(val);
   }
@@ -139,7 +146,7 @@ function extractString(fields: Record<string, unknown> | null | undefined, keys:
 function extractNumber(fields: Record<string, unknown> | null | undefined, keys: string[]): number | null {
   if (!fields) return null;
   for (const k of keys) {
-    const raw = fields[k];
+    const raw = unwrapFieldValue(fields[k]);
     if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
     if (typeof raw === 'string') {
       const cleaned = raw.replace(/,/g, '').match(/-?\d+(?:\.\d+)?/);

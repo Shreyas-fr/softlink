@@ -1,3 +1,4 @@
+import net from 'node:net';
 import { scanDocumentBuffer } from '../../services/docIntelligence/DocumentScannerService';
 import {
   assessTradeCompliance,
@@ -65,6 +66,56 @@ describe('Phase 3B Verification — Malware Scanning (Part B) & Trade Compliance
           'Filename.DoubleExtensionSpoofing',
         ]),
       );
+    });
+
+    it('communicates over real TCP zINSTREAM wire protocol (OK, FOUND, and abrupt disconnect fail-closed)', async () => {
+      const startMockClamd = (mode: 'OK' | 'FOUND' | 'ABORT') =>
+        new Promise<{ server: net.Server; port: number }>((resolve) => {
+          const srv = net.createServer((socket) => {
+            socket.on('data', () => {
+              if (mode === 'ABORT') {
+                socket.destroy();
+              } else if (mode === 'FOUND') {
+                socket.end('stream: Eicar-Signature FOUND\0');
+              } else {
+                socket.end('stream: OK\0');
+              }
+            });
+          });
+          srv.listen(0, '127.0.0.1', () => {
+            const addr = srv.address() as net.AddressInfo;
+            resolve({ server: srv, port: addr.port });
+          });
+        });
+
+      const cleanPdf = Buffer.from('%PDF-1.4\n1 0 obj\n<< /Type /Catalog >>\nendobj\n%%EOF', 'utf8');
+      process.env.CLAMAV_HOST = '127.0.0.1';
+      delete process.env.CLAMAV_FAIL_CLOSED;
+
+      // 1. OK response
+      const okSrv = await startMockClamd('OK');
+      process.env.CLAMAV_PORT = String(okSrv.port);
+      const okRes = await scanDocumentBuffer(cleanPdf, 'clean.pdf', 'application/pdf');
+      okSrv.server.close();
+      expect(okRes.clean).toBe(true);
+      expect(okRes.scanner).toBe('clamav+builtin-heuristic');
+
+      // 2. FOUND response
+      const foundSrv = await startMockClamd('FOUND');
+      process.env.CLAMAV_PORT = String(foundSrv.port);
+      const foundRes = await scanDocumentBuffer(cleanPdf, 'infected.pdf', 'application/pdf');
+      foundSrv.server.close();
+      expect(foundRes.clean).toBe(false);
+      expect(foundRes.scanner).toBe('clamav+builtin-heuristic');
+      expect(foundRes.threats.some((t) => t.includes('Eicar-Signature'))).toBe(true);
+
+      // 3. Abrupt socket disconnect -> fail-closed
+      const abortSrv = await startMockClamd('ABORT');
+      process.env.CLAMAV_PORT = String(abortSrv.port);
+      const abortRes = await scanDocumentBuffer(cleanPdf, 'drop.pdf', 'application/pdf');
+      abortSrv.server.close();
+      expect(abortRes.clean).toBe(false);
+      expect(abortRes.threats).toContain('ClamAV.ScannerUnavailable');
     });
   });
 

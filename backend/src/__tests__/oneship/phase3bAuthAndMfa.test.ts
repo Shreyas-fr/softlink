@@ -80,6 +80,8 @@ describe('OneShip Option C — Phase 3B TOTP MFA & Refresh-Token Rotation', () =
           mfaSecret: string | null;
           mfaEnabled: boolean;
           mfaEnrolledAt: Date | null;
+          mfaLastUsedStep: number | null;
+          mfaRecoveryCodeHashes: unknown;
           roles: Array<{ role: { name: string; permissions: string[] } }>;
         }>;
         sessions: Array<{
@@ -113,6 +115,8 @@ describe('OneShip Option C — Phase 3B TOTP MFA & Refresh-Token Rotation', () =
             mfaSecret: null,
             mfaEnabled: false,
             mfaEnrolledAt: null,
+            mfaLastUsedStep: null,
+            mfaRecoveryCodeHashes: null,
             roles: [{ role: { name: 'admin', permissions: ['*'] } }],
           },
         ],
@@ -230,7 +234,11 @@ describe('OneShip Option C — Phase 3B TOTP MFA & Refresh-Token Rotation', () =
         url: '/api/v1/oneship/security/mfa/status',
       });
       expect(status1.statusCode).toBe(200);
-      expect(status1.json().data).toEqual({ mfaEnabled: false, mfaEnrolledAt: null });
+      expect(status1.json().data).toEqual({
+        mfaEnabled: false,
+        mfaEnrolledAt: null,
+        remainingRecoveryCodes: 0,
+      });
 
       // 2. Enroll
       const enrollRes = await app.inject({
@@ -372,6 +380,74 @@ describe('OneShip Option C — Phase 3B TOTP MFA & Refresh-Token Rotation', () =
       // Raw refresh token must never appear in stored sessions or audit logs
       expect(JSON.stringify(state.sessions)).not.toContain(token1);
       expect(JSON.stringify(state.auditLogs)).not.toContain(token1);
+
+      await app.close();
+    });
+
+    it('enforces multi-instance TOTP replay via DB mfaLastUsedStep and supports single-use hashed recovery codes', async () => {
+      const { app, state } = buildSecurityApp();
+      await app.ready();
+
+      // Enroll + verify MFA
+      const enrollRes = await app.inject({ method: 'POST', url: '/api/v1/oneship/security/mfa/enroll' });
+      const { secretBase32 } = enrollRes.json().data;
+      const code = generateTotpCode(secretBase32);
+
+      const verifyRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/oneship/security/mfa/verify',
+        payload: { code },
+      });
+      expect(verifyRes.statusCode).toBe(200);
+      const recoveryCodes: string[] = verifyRes.json().data.recoveryCodes;
+      expect(recoveryCodes).toHaveLength(8);
+      expect(recoveryCodes[0]).toMatch(/^[A-Z2-9]{4}-[A-Z2-9]{4}$/);
+
+      // Plaintext recovery codes must NEVER be stored in DB
+      const storedHashesJson = JSON.stringify(state.users[0].mfaRecoveryCodeHashes);
+      for (const rc of recoveryCodes) {
+        expect(storedHashesJson).not.toContain(rc);
+        expect(storedHashesJson).not.toContain(rc.replace('-', ''));
+      }
+
+      // Simulate a SECOND app instance by clearing the in-memory replay cache
+      resetTotpReplayCache();
+      // DB mfaLastUsedStep must STILL reject the same TOTP step!
+      const crossInstanceReplay = await app.inject({
+        method: 'POST',
+        url: '/api/v1/oneship/security/mfa/disable',
+        payload: { code },
+      });
+      expect(crossInstanceReplay.statusCode).toBe(400);
+      expect(crossInstanceReplay.json().error).toContain('already been used');
+
+      // Consume recovery code #1 -> succeeds, remaining drops from 8 -> 7
+      const use1 = await app.inject({
+        method: 'POST',
+        url: '/api/v1/oneship/security/mfa/recovery-codes/verify',
+        payload: { recoveryCode: recoveryCodes[0] },
+      });
+      expect(use1.statusCode).toBe(200);
+      expect(use1.json().data).toEqual({ verified: true, remainingRecoveryCodes: 7 });
+
+      // Reusing recovery code #1 must fail (single-use!)
+      const reuse1 = await app.inject({
+        method: 'POST',
+        url: '/api/v1/oneship/security/mfa/recovery-codes/verify',
+        payload: { recoveryCode: recoveryCodes[0] },
+      });
+      expect(reuse1.statusCode).toBe(400);
+      expect(reuse1.json().error).toContain('already been used');
+
+      // Disabling MFA with unused recovery code #2 succeeds
+      const disableViaRecovery = await app.inject({
+        method: 'POST',
+        url: '/api/v1/oneship/security/mfa/disable',
+        payload: { recoveryCode: recoveryCodes[1] },
+      });
+      expect(disableViaRecovery.statusCode).toBe(200);
+      expect(state.users[0].mfaEnabled).toBe(false);
+      expect(state.users[0].mfaRecoveryCodeHashes).toBeNull();
 
       await app.close();
     });
