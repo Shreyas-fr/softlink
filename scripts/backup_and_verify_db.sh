@@ -16,14 +16,22 @@ if [[ -z "${BACKUP_ENCRYPTION_KEY:-}" ]]; then
   exit 1
 fi
 
-for cmd in pg_dump openssl; do
+if [[ -n "${PG_DUMP_BIN:-}" ]]; then
+  PG_DUMP="$PG_DUMP_BIN"
+elif [[ -x "/Applications/Postgres.app/Contents/Versions/latest/bin/pg_dump" ]]; then
+  PG_DUMP="/Applications/Postgres.app/Contents/Versions/latest/bin/pg_dump"
+else
+  PG_DUMP="pg_dump"
+fi
+
+for cmd in "$PG_DUMP" openssl; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
-    echo "ERROR: Required command '$cmd' not found in PATH." >&2
+    echo "ERROR: Required command '$cmd' not found." >&2
     exit 1
   fi
 done
 
-BACKUP_DIR="${BACKUP_DIR:-./backups}"
+BACKUP_DIR="${1:-${BACKUP_DIR:-./backups}}"
 mkdir -p "$BACKUP_DIR"
 
 TIMESTAMP="$(date -u +"%Y%m%dT%H%M%SZ")"
@@ -32,7 +40,7 @@ ENC_FILE="${BACKUP_DIR}/${BASE_NAME}.sql.enc"
 SHA_FILE="${ENC_FILE}.sha256"
 
 echo "[1/3] Dumping and encrypting database to ${ENC_FILE}..."
-pg_dump "$DATABASE_URL" --no-owner --no-acl \
+"$PG_DUMP" "$DATABASE_URL" --no-owner --no-acl \
   | openssl enc -aes-256-cbc -pbkdf2 -salt -pass env:BACKUP_ENCRYPTION_KEY -out "$ENC_FILE"
 
 if [[ ! -s "$ENC_FILE" ]]; then
@@ -54,7 +62,7 @@ fi
 echo "[3/3] Verifying encrypted backup header via non-destructive stdout decrypt..."
 HEADER_PREVIEW="$(
   openssl enc -d -aes-256-cbc -pbkdf2 -pass env:BACKUP_ENCRYPTION_KEY -in "$ENC_FILE" \
-    | head -n 40
+    | awk 'NR<=40 { print }'
 )"
 
 if ! grep -q "PostgreSQL database dump" <<< "$HEADER_PREVIEW"; then
