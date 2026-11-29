@@ -8,8 +8,11 @@ import {
   encryptMfaSecret,
   generateMfaSecret,
   generateTotpCode,
+  resetTotpReplayCache,
+  verifyAndConsumeTotpCode,
   verifyTotpCode,
 } from '../../services/docIntelligence/MfaService';
+import { resetOneShipApiRateLimitStore } from '../../services/docIntelligence/rateLimiter';
 import {
   hashRefreshToken,
   oneshipSecurityAuthenticatedRoutes,
@@ -60,6 +63,11 @@ describe('OneShip Option C — Phase 3B TOTP MFA & Refresh-Token Rotation', () =
   });
 
   describe('MFA lifecycle & Refresh-Token Rotation HTTP routes', () => {
+    beforeEach(() => {
+      resetTotpReplayCache();
+      resetOneShipApiRateLimitStore();
+    });
+
     function buildSecurityApp() {
       const state: {
         users: Array<{
@@ -166,6 +174,7 @@ describe('OneShip Option C — Phase 3B TOTP MFA & Refresh-Token Rotation', () =
           updateMany: jest.fn(async ({ where, data }: any) => {
             let count = 0;
             for (const s of state.sessions) {
+              if (where.id && s.id !== where.id) continue;
               if (where.userId && s.userId !== where.userId) continue;
               if (where.revokedAt === null && s.revokedAt !== null) continue;
               Object.assign(s, data);
@@ -257,16 +266,112 @@ describe('OneShip Option C — Phase 3B TOTP MFA & Refresh-Token Rotation', () =
       expect(okVerify.json().data.mfaEnrolledAt).toBeTruthy();
       expect(state.auditLogs.map((l) => l.action)).toContain('security.mfa_enabled');
 
-      // 5. Disable MFA with valid code
+      // 4b. Replaying the exact same TOTP code must be rejected
+      const replayCodeRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/oneship/security/mfa/disable',
+        payload: { code: validCode },
+      });
+      expect(replayCodeRes.statusCode).toBe(400);
+      expect(replayCodeRes.json().error).toContain('already been used');
+      expect(state.auditLogs.map((l) => l.action)).toContain('security.mfa_replay_rejected');
+
+      // 5. Disable MFA with a fresh valid code (next 30s step within +1 window)
+      const nextStepCode = generateTotpCode(secretBase32, Date.now() + 30_000);
       const disableRes = await app.inject({
         method: 'POST',
         url: '/api/v1/oneship/security/mfa/disable',
-        payload: { code: generateTotpCode(secretBase32) },
+        payload: { code: nextStepCode },
       });
       expect(disableRes.statusCode).toBe(200);
       expect(disableRes.json().data).toEqual({ mfaEnabled: false, mfaEnrolledAt: null });
       expect(state.users[0].mfaSecret).toBeNull();
       expect(state.auditLogs.map((l) => l.action)).toContain('security.mfa_disabled');
+
+      await app.close();
+    });
+
+    it('rejects TOTP code replay at service level and accepts next time step', () => {
+      const secret = generateMfaSecret();
+      const t0 = 1_700_000_000_000;
+      const code = generateTotpCode(secret, t0);
+
+      const first = verifyAndConsumeTotpCode(USER_ID, secret, code, t0);
+      expect(first.valid).toBe(true);
+      expect(first.replayed).toBe(false);
+
+      const second = verifyAndConsumeTotpCode(USER_ID, secret, code, t0 + 5_000);
+      expect(second.valid).toBe(false);
+      expect(second.replayed).toBe(true);
+
+      const nextCode = generateTotpCode(secret, t0 + 30_000);
+      const third = verifyAndConsumeTotpCode(USER_ID, secret, nextCode, t0 + 30_000);
+      expect(third.valid).toBe(true);
+      expect(third.replayed).toBe(false);
+    });
+
+    it('enforces brute-force rate limits on MFA verification (429 + AuditLog)', async () => {
+      const { app, state } = buildSecurityApp();
+      await app.ready();
+
+      await app.inject({ method: 'POST', url: '/api/v1/oneship/security/mfa/enroll' });
+
+      // 5 bad attempts allowed, 6th must be 429
+      for (let i = 0; i < 5; i++) {
+        const res = await app.inject({
+          method: 'POST',
+          url: '/api/v1/oneship/security/mfa/verify',
+          payload: { code: '000000' },
+        });
+        expect(res.statusCode).toBe(400);
+      }
+
+      const throttled = await app.inject({
+        method: 'POST',
+        url: '/api/v1/oneship/security/mfa/verify',
+        payload: { code: '000000' },
+      });
+      expect(throttled.statusCode).toBe(429);
+      expect(throttled.headers['retry-after']).toBeDefined();
+      expect(state.auditLogs.map((l) => l.action)).toContain('security.rate_limit_exceeded');
+
+      await app.close();
+    });
+
+    it('handles concurrent refresh-token rotation atomically so only one succeeds and replay revokes all sessions', async () => {
+      const { app, state } = buildSecurityApp();
+      await app.ready();
+
+      const issueRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/oneship/auth/issue-refresh',
+      });
+      const token1: string = issueRes.json().data.refreshToken;
+
+      // Fire two concurrent refresh requests with the exact same refreshToken
+      const [resA, resB] = await Promise.all([
+        app.inject({
+          method: 'POST',
+          url: '/api/v1/oneship/auth/refresh',
+          payload: { refreshToken: token1 },
+        }),
+        app.inject({
+          method: 'POST',
+          url: '/api/v1/oneship/auth/refresh',
+          payload: { refreshToken: token1 },
+        }),
+      ]);
+
+      const statuses = [resA.statusCode, resB.statusCode].sort();
+      expect(statuses).toEqual([200, 401]);
+
+      // Replay detection must have revoked ALL sessions including the winner's new session
+      expect(state.sessions.every((s) => s.revokedAt !== null)).toBe(true);
+      expect(state.auditLogs.map((l) => l.action)).toContain('security.refresh_token_reuse_detected');
+
+      // Raw refresh token must never appear in stored sessions or audit logs
+      expect(JSON.stringify(state.sessions)).not.toContain(token1);
+      expect(JSON.stringify(state.auditLogs)).not.toContain(token1);
 
       await app.close();
     });

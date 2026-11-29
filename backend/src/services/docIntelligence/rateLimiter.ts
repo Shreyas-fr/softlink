@@ -30,11 +30,28 @@ export function resetOneShipApiRateLimitStore(): void {
   actorRateLimitBuckets.clear();
 }
 
+export interface ActorRateLimitOptions {
+  limit?: number;
+  windowMs?: number;
+}
+
 export function checkAndRecordActorRateLimit(
   actorKey: string,
   nowMs: number = Date.now(),
+  options?: ActorRateLimitOptions,
 ): ActorRateLimitResult {
-  const limit = getOneShipApiRateLimitPerMin();
+  const configuredGlobalLimit = getOneShipApiRateLimitPerMin();
+  const limit =
+    options?.limit !== undefined
+      ? configuredGlobalLimit <= 0
+        ? 0
+        : Math.max(0, Math.floor(options.limit))
+      : configuredGlobalLimit;
+  const windowMs =
+    options?.windowMs !== undefined && options.windowMs > 0
+      ? Math.floor(options.windowMs)
+      : RATE_LIMIT_WINDOW_MS;
+
   if (limit <= 0) {
     return {
       allowed: true,
@@ -44,14 +61,14 @@ export function checkAndRecordActorRateLimit(
     };
   }
 
-  const cutoff = nowMs - RATE_LIMIT_WINDOW_MS;
+  const cutoff = nowMs - windowMs;
   const existing = actorRateLimitBuckets.get(actorKey) ?? [];
   const active = existing.filter((ts) => ts > cutoff);
 
   if (active.length >= limit) {
     actorRateLimitBuckets.set(actorKey, active);
     const oldestTs = active[0] ?? nowMs;
-    const retryAfterMs = Math.max(1_000, oldestTs + RATE_LIMIT_WINDOW_MS - nowMs);
+    const retryAfterMs = Math.max(1_000, oldestTs + windowMs - nowMs);
     return {
       allowed: false,
       limit,

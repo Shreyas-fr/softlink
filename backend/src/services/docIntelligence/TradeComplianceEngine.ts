@@ -18,6 +18,8 @@ export interface TradeComplianceDocumentInput {
   documentType: string;
   version?: number;
   isLatest?: boolean;
+  approvalStatus?: string | null;
+  verificationStatus?: string | null;
   fileName?: string | null;
   extractedFields?: Record<string, unknown> | null;
 }
@@ -239,7 +241,9 @@ export function assessTradeCompliance(
   const destinationCountry = normalizeCountryCode(input.destinationCountry);
   const { corridor, ruleSet } = resolveCorridor(originCountry, destinationCountry);
 
-  const latestDocs = input.documents.filter((d) => d.isLatest !== false);
+  const latestDocs = input.documents.filter(
+    (d) => d.isLatest !== false && (d.approvalStatus ?? '').toUpperCase() !== 'QUARANTINED',
+  );
   const presentDocTypes = new Set(latestDocs.map((d) => d.documentType.trim().toUpperCase()));
 
   const mandatoryDocs: string[] = ['COMMERCIAL_INVOICE', 'PACKING_LIST'];
@@ -299,12 +303,14 @@ export function assessTradeCompliance(
     });
   }
 
-  // 4. HS Code detection across extracted fields and cargo description
+  // 4. HS Code format detection across extracted fields and cargo description (pattern check only; not official tariff validation)
   let hsCodeDetected: string | null = null;
   let hsSourceRef: string | undefined;
+  let hsFromUnverified = false;
 
   for (const doc of latestDocs) {
     const fields = doc.extractedFields ?? null;
+    const isUnverified = (doc.verificationStatus ?? '').toUpperCase() === 'UNVERIFIED';
     const explicitHs = extractStringField(fields, [
       'hsCode',
       'hs_code',
@@ -317,6 +323,7 @@ export function assessTradeCompliance(
       if (matched) {
         hsCodeDetected = matched;
         hsSourceRef = doc.fileName ?? doc.documentType;
+        hsFromUnverified = isUnverified;
         break;
       }
     }
@@ -326,6 +333,7 @@ export function assessTradeCompliance(
       if (matched) {
         hsCodeDetected = matched;
         hsSourceRef = doc.fileName ?? doc.documentType;
+        hsFromUnverified = isUnverified;
         break;
       }
     }
@@ -341,18 +349,19 @@ export function assessTradeCompliance(
 
   checks.push({
     code: 'HS_CODE_PRESENT',
-    label: 'HS / Tariff Code (6–10 digits)',
+    label: 'HS / Tariff Code Pattern (6–10 digits)',
     severity: 'WARNING',
     passed: Boolean(hsCodeDetected),
     detail: hsCodeDetected
-      ? `Detected HS Code ${hsCodeDetected}${hsSourceRef ? ` in ${hsSourceRef}` : ''}.`
-      : 'No 6–10 digit HS / Harmonized Tariff code found in extracted document fields or cargo description.',
+      ? `Format-only HS code pattern detected (${hsCodeDetected})${hsSourceRef ? ` in ${hsSourceRef}` : ''} — not an official tariff classification.${hsFromUnverified ? ' Source extraction is UNVERIFIED and requires human review.' : ''}`
+      : 'No 6–10 digit HS / Harmonized Tariff code pattern found in extracted document fields or cargo description.',
     sourceRef: hsSourceRef,
   });
 
   // 5. ISO-4217 Currency presence check
   let detectedCurrency: string | null = null;
   let currencySourceRef: string | undefined;
+  let currencyFromUnverified = false;
 
   for (const doc of latestDocs) {
     const currencyRaw = extractStringField(doc.extractedFields, ['currency', 'invoiceCurrency']);
@@ -361,6 +370,7 @@ export function assessTradeCompliance(
       if (ISO_4217_CURRENCIES.has(upper)) {
         detectedCurrency = upper;
         currencySourceRef = doc.fileName ?? doc.documentType;
+        currencyFromUnverified = (doc.verificationStatus ?? '').toUpperCase() === 'UNVERIFIED';
         break;
       }
     }
@@ -372,7 +382,7 @@ export function assessTradeCompliance(
     severity: 'WARNING',
     passed: Boolean(detectedCurrency),
     detail: detectedCurrency
-      ? `Valid ISO-4217 currency (${detectedCurrency}) declared${currencySourceRef ? ` in ${currencySourceRef}` : ''}.`
+      ? `Valid ISO-4217 currency (${detectedCurrency}) declared${currencySourceRef ? ` in ${currencySourceRef}` : ''}.${currencyFromUnverified ? ' Source extraction is UNVERIFIED and requires human review.' : ''}`
       : 'No valid 3-letter ISO-4217 currency code detected in extracted invoice/document fields.',
     sourceRef: currencySourceRef,
   });
@@ -380,6 +390,7 @@ export function assessTradeCompliance(
   // 6. Gross weight presence check
   let detectedGrossWeight: number | null = null;
   let weightSourceRef: string | undefined;
+  let weightFromUnverified = false;
 
   for (const doc of latestDocs) {
     const fields = doc.extractedFields;
@@ -388,6 +399,7 @@ export function assessTradeCompliance(
     if (gw !== null) {
       detectedGrossWeight = gw;
       weightSourceRef = doc.fileName ?? doc.documentType;
+      weightFromUnverified = (doc.verificationStatus ?? '').toUpperCase() === 'UNVERIFIED';
       break;
     }
   }
@@ -399,7 +411,7 @@ export function assessTradeCompliance(
     passed: detectedGrossWeight !== null,
     detail:
       detectedGrossWeight !== null
-        ? `Gross weight (${detectedGrossWeight}) declared${weightSourceRef ? ` in ${weightSourceRef}` : ''}.`
+        ? `Gross weight (${detectedGrossWeight}) declared${weightSourceRef ? ` in ${weightSourceRef}` : ''}.${weightFromUnverified ? ' Source extraction is UNVERIFIED and requires human review.' : ''}`
         : 'Positive gross weight not found in extracted shipping documents.',
     sourceRef: weightSourceRef,
   });

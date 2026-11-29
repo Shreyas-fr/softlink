@@ -128,16 +128,20 @@ export async function scanDocumentBuffer(
     threats.push('Filename.DoubleExtensionSpoofing');
   }
 
-  // 4. Optional ClamAV TCP zINSTREAM hook
+  // 4. Optional ClamAV TCP zINSTREAM hook (fail-closed by default when CLAMAV_HOST is explicitly set)
   let scanner = 'builtin-heuristic';
   const clamHost = process.env.CLAMAV_HOST?.trim();
   const clamPortRaw = process.env.CLAMAV_PORT?.trim();
+  const clamFailClosed = process.env.CLAMAV_FAIL_CLOSED !== '0';
   if (clamHost) {
     const clamPort = clamPortRaw && Number.isFinite(Number(clamPortRaw)) ? Number(clamPortRaw) : 3310;
     const clamResult = await scanWithClamAv(buffer, clamHost, clamPort);
     if (clamResult.scanned) {
       scanner = 'clamav+builtin-heuristic';
       threats.push(...clamResult.threats);
+    } else if (clamFailClosed) {
+      scanner = 'clamav';
+      threats.push('ClamAV.ScannerUnavailable');
     }
   }
 

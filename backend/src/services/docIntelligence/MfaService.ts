@@ -137,6 +137,79 @@ export function verifyTotpCode(
   return matched;
 }
 
+const TOTP_REPLAY_TTL_MS = 120_000; // Covers [-1, +1] 30s steps + skew buffer
+const totpUsedStepCache = new Map<string, number>();
+
+export interface TotpConsumeResult {
+  valid: boolean;
+  replayed: boolean;
+  matchedStep: number | null;
+}
+
+function pruneExpiredTotpReplayEntries(nowMs: number): void {
+  for (const [key, expiresAt] of totpUsedStepCache.entries()) {
+    if (expiresAt <= nowMs) {
+      totpUsedStepCache.delete(key);
+    }
+  }
+}
+
+/**
+ * Reset the in-memory TOTP replay cache (intended for unit/integration tests).
+ */
+export function resetTotpReplayCache(): void {
+  totpUsedStepCache.clear();
+}
+
+/**
+ * Verify a 6-digit TOTP code and consume it for `(userId, timeStep, code)` so the
+ * same OTP cannot be replayed within the validity window.
+ */
+export function verifyAndConsumeTotpCode(
+  userId: string,
+  secretBase32: string,
+  code: string,
+  timestampMs: number = Date.now(),
+  window = 1,
+): TotpConsumeResult {
+  const normalized = code.trim();
+  if (!/^\d{6}$/.test(normalized)) {
+    return { valid: false, replayed: false, matchedStep: null };
+  }
+
+  pruneExpiredTotpReplayEntries(timestampMs);
+
+  const providedBuf = Buffer.from(normalized, 'utf8');
+  let matchedStep: number | null = null;
+  const baseStep = Math.floor(timestampMs / 1000 / TOTP_PERIOD_SECONDS);
+
+  for (let offset = -window; offset <= window; offset++) {
+    const candidateStep = baseStep + offset;
+    if (candidateStep < 0) continue;
+    const candidateTs = candidateStep * TOTP_PERIOD_SECONDS * 1000;
+    const candidate = generateTotpCode(secretBase32, candidateTs);
+    const candidateBuf = Buffer.from(candidate, 'utf8');
+    if (candidateBuf.length === providedBuf.length && timingSafeEqual(candidateBuf, providedBuf)) {
+      if (matchedStep === null) {
+        matchedStep = candidateStep;
+      }
+    }
+  }
+
+  if (matchedStep === null) {
+    return { valid: false, replayed: false, matchedStep: null };
+  }
+
+  const replayKey = `${userId}:${matchedStep}:${normalized}`;
+  const existingExpiry = totpUsedStepCache.get(replayKey);
+  if (existingExpiry !== undefined && existingExpiry > timestampMs) {
+    return { valid: false, replayed: true, matchedStep };
+  }
+
+  totpUsedStepCache.set(replayKey, timestampMs + TOTP_REPLAY_TTL_MS);
+  return { valid: true, replayed: false, matchedStep };
+}
+
 /** Encrypt a Base32 TOTP secret for at-rest storage in User.mfaSecret. */
 export function encryptMfaSecret(secretBase32: string): string {
   return encryptString(secretBase32);

@@ -2535,13 +2535,18 @@ export async function oneshipCollaborationRoutes(server: FastifyInstance) {
         },
       }),
       server.prisma.documentVersion.findMany({
-        where: { orgId: access.ownerOrgId, shipmentId, isLatest: true },
+        where: {
+          orgId: access.ownerOrgId,
+          shipmentId,
+          isLatest: true,
+          approvalStatus: { not: 'QUARANTINED' },
+        },
         include: {
           attachment: { select: { fileName: true } },
           extractionResults: {
             orderBy: { createdAt: 'desc' },
             take: 1,
-            select: { fields: true },
+            select: { fields: true, verificationStatus: true },
           },
         },
         orderBy: [{ createdAt: 'asc' }],
@@ -2561,6 +2566,8 @@ export async function oneshipCollaborationRoutes(server: FastifyInstance) {
         documentType: doc.documentType,
         version: doc.version,
         isLatest: doc.isLatest,
+        approvalStatus: doc.approvalStatus,
+        verificationStatus: doc.extractionResults?.[0]?.verificationStatus ?? null,
         fileName: doc.attachment?.fileName ?? null,
         extractedFields: (doc.extractionResults?.[0]?.fields ?? null) as Record<string, unknown> | null,
       })),

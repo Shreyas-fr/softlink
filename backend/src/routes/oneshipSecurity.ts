@@ -5,10 +5,13 @@ import {
   decryptMfaSecret,
   encryptMfaSecret,
   generateMfaSecret,
-  verifyTotpCode,
+  verifyAndConsumeTotpCode,
 } from '../services/docIntelligence/MfaService.js';
+import { checkAndRecordActorRateLimit } from '../services/docIntelligence/rateLimiter.js';
 
 const MFA_ISSUER = 'OneShip';
+const MFA_RATE_LIMIT = { limit: 5, windowMs: 5 * 60 * 1000 }; // 5 attempts per 5 minutes
+const REFRESH_RATE_LIMIT = { limit: 30, windowMs: 60 * 1000 }; // 30 attempts per minute
 const REFRESH_TOKEN_PREFIX = 'os_rt_';
 const REFRESH_TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
 const ACCESS_TOKEN_TTL_SECONDS = 900; // 15 minutes
@@ -189,6 +192,25 @@ export async function oneshipSecurityAuthenticatedRoutes(server: FastifyInstance
       return { data: null, error: 'Authentication required' };
     }
 
+    const mfaRate = checkAndRecordActorRateLimit(`mfa_verify:${callerOrgId}:${userId}`, Date.now(), MFA_RATE_LIMIT);
+    if (!mfaRate.allowed) {
+      await server.prisma.auditLog.create({
+        data: {
+          orgId: callerOrgId,
+          entityType: 'user',
+          entityId: userId,
+          action: 'security.rate_limit_exceeded',
+          description: 'MFA verification rate limit exceeded',
+          userId,
+          ipAddress: req.ip ?? null,
+          userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
+        },
+      });
+      reply.header('Retry-After', String(mfaRate.retryAfterSeconds));
+      reply.code(429);
+      return { data: null, error: 'Too many MFA verification attempts. Please retry later.' };
+    }
+
     const { code } = (req.body ?? {}) as { code?: string };
     const user = await server.prisma.user.findUnique({
       where: { id: userId, organizationId: callerOrgId },
@@ -213,7 +235,24 @@ export async function oneshipSecurityAuthenticatedRoutes(server: FastifyInstance
       return { data: null, error: 'Stored MFA secret could not be decrypted' };
     }
 
-    if (!code || !verifyTotpCode(secretBase32, code)) {
+    const totpResult = code ? verifyAndConsumeTotpCode(user.id, secretBase32, code) : { valid: false, replayed: false, matchedStep: null };
+    if (!totpResult.valid) {
+      if (totpResult.replayed) {
+        await server.prisma.auditLog.create({
+          data: {
+            orgId: callerOrgId,
+            entityType: 'user',
+            entityId: user.id,
+            action: 'security.mfa_replay_rejected',
+            description: 'Replayed TOTP code rejected on MFA verification',
+            userId: user.id,
+            ipAddress: req.ip ?? null,
+            userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
+          },
+        });
+        reply.code(400);
+        return { data: null, error: 'TOTP code has already been used; wait for the next 30-second code' };
+      }
       reply.code(400);
       return { data: null, error: 'Invalid TOTP verification code' };
     }
@@ -272,6 +311,25 @@ export async function oneshipSecurityAuthenticatedRoutes(server: FastifyInstance
       return { data: null, error: 'Authentication required' };
     }
 
+    const mfaRate = checkAndRecordActorRateLimit(`mfa_disable:${callerOrgId}:${userId}`, Date.now(), MFA_RATE_LIMIT);
+    if (!mfaRate.allowed) {
+      await server.prisma.auditLog.create({
+        data: {
+          orgId: callerOrgId,
+          entityType: 'user',
+          entityId: userId,
+          action: 'security.rate_limit_exceeded',
+          description: 'MFA disable rate limit exceeded',
+          userId,
+          ipAddress: req.ip ?? null,
+          userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
+        },
+      });
+      reply.header('Retry-After', String(mfaRate.retryAfterSeconds));
+      reply.code(429);
+      return { data: null, error: 'Too many MFA verification attempts. Please retry later.' };
+    }
+
     const { code } = (req.body ?? {}) as { code?: string };
     const user = await server.prisma.user.findUnique({
       where: { id: userId, organizationId: callerOrgId },
@@ -296,7 +354,24 @@ export async function oneshipSecurityAuthenticatedRoutes(server: FastifyInstance
       return { data: null, error: 'Stored MFA secret could not be decrypted' };
     }
 
-    if (!code || !verifyTotpCode(secretBase32, code)) {
+    const totpResult = code ? verifyAndConsumeTotpCode(user.id, secretBase32, code) : { valid: false, replayed: false, matchedStep: null };
+    if (!totpResult.valid) {
+      if (totpResult.replayed) {
+        await server.prisma.auditLog.create({
+          data: {
+            orgId: callerOrgId,
+            entityType: 'user',
+            entityId: user.id,
+            action: 'security.mfa_replay_rejected',
+            description: 'Replayed TOTP code rejected on MFA disable',
+            userId: user.id,
+            ipAddress: req.ip ?? null,
+            userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
+          },
+        });
+        reply.code(400);
+        return { data: null, error: 'TOTP code has already been used; wait for the next 30-second code' };
+      }
       reply.code(400);
       return { data: null, error: 'Invalid TOTP verification code' };
     }
@@ -401,6 +476,17 @@ export async function oneshipSecurityPublicRoutes(server: FastifyInstance) {
       },
     },
   }, async (req, reply) => {
+    const refreshRate = checkAndRecordActorRateLimit(
+      `auth_refresh:${req.ip ?? 'unknown'}`,
+      Date.now(),
+      REFRESH_RATE_LIMIT,
+    );
+    if (!refreshRate.allowed) {
+      reply.header('Retry-After', String(refreshRate.retryAfterSeconds));
+      reply.code(429);
+      return { data: null, error: 'Too many token refresh attempts. Please retry later.' };
+    }
+
     const { refreshToken } = (req.body ?? {}) as { refreshToken?: string };
     const rawToken = typeof refreshToken === 'string' ? refreshToken.trim() : '';
     if (!rawToken) {
@@ -466,15 +552,40 @@ export async function oneshipSecurityPublicRoutes(server: FastifyInstance) {
     const newHash = hashRefreshToken(newRefreshToken);
     const newExpiresAt = new Date(now.getTime() + REFRESH_TOKEN_TTL_MS);
 
-    await server.prisma.$transaction(async (tx) => {
+    const rotationResult = await server.prisma.$transaction(async (tx) => {
+      // Atomic CAS: only one concurrent refresh request can consume an unrevoked Session row.
       // tenancy-exempt: Session is scoped by verified session.id + session.userId (no orgId column on Session).
-      await tx.session.update({
-        where: { id: session.id, userId: session.userId },
+      const claimed = await tx.session.updateMany({
+        where: { id: session.id, userId: session.userId, revokedAt: null },
         data: {
           revokedAt: now,
           replacedByTokenHash: newHash,
         },
       });
+
+      if (claimed.count === 0) {
+        // Concurrent rotation race lost — treat as refresh-token replay and revoke ALL active sessions.
+        // tenancy-exempt: Session is scoped by verified session.userId (no orgId column on Session).
+        await tx.session.updateMany({
+          where: { userId: session.userId, revokedAt: null },
+          data: { revokedAt: now },
+        });
+
+        await tx.auditLog.create({
+          data: {
+            orgId: session.user.organizationId,
+            entityType: 'session',
+            entityId: session.id,
+            action: 'security.refresh_token_reuse_detected',
+            description: 'Concurrent refresh token reuse/replay detected; all active sessions for user revoked',
+            userId: session.userId,
+            ipAddress: req.ip ?? null,
+            userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
+          },
+        });
+
+        return { replayed: true as const };
+      }
 
       await tx.session.create({
         data: {
@@ -485,7 +596,14 @@ export async function oneshipSecurityPublicRoutes(server: FastifyInstance) {
           expiresAt: newExpiresAt,
         },
       });
+
+      return { replayed: false as const };
     });
+
+    if (rotationResult.replayed) {
+      reply.code(401);
+      return { data: null, error: 'Refresh token reuse detected; all sessions revoked' };
+    }
 
     const { roles, permissions } = aggregateRolesAndPermissions(session.user.roles);
     const token = mintShortLivedAccessToken({
