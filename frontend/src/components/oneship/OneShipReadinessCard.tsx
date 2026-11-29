@@ -1,12 +1,15 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import {
   AlertTriangle,
+  BellRing,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Clock,
   Loader2,
   ShieldCheck,
 } from 'lucide-react';
+import { toast } from 'sonner';
 
 import { API_URL } from '../../api';
 import { Badge } from '@/components/ui/badge';
@@ -16,6 +19,7 @@ import {
   OneShipReadinessCheck,
   OneShipReadinessStatus,
   OneShipShipmentReadiness,
+  OneShipShipmentSla,
   formatDocumentType,
   formatReadinessStatus,
   readinessStatusVariant,
@@ -24,6 +28,7 @@ import {
 interface OneShipReadinessCardProps {
   shipmentId: string;
   refreshKey?: number;
+  onSlaEscalated?: () => void;
 }
 
 function progressBarColorClass(status?: string | null): string {
@@ -42,23 +47,37 @@ function progressBarColorClass(status?: string | null): string {
 export function OneShipReadinessCard({
   shipmentId,
   refreshKey = 0,
+  onSlaEscalated,
 }: OneShipReadinessCardProps) {
   const [readiness, setReadiness] = useState<OneShipShipmentReadiness | null>(null);
+  const [sla, setSla] = useState<OneShipShipmentSla | null>(null);
+  const [escalating, setEscalating] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [checklistOpen, setChecklistOpen] = useState(true);
 
-  const loadReadiness = useCallback(
+  const loadReadinessAndSla = useCallback(
     async (isInitial = false) => {
       if (isInitial) setLoading(true);
       try {
-        const res = await fetch(`${API_URL}/api/v1/oneship/shipments/${shipmentId}/readiness`);
-        const json = await res.json();
-        if (!res.ok || json.error) {
-          throw new Error(json.error || 'Failed to load shipment readiness');
+        const [readinessRes, slaRes] = await Promise.all([
+          fetch(`${API_URL}/api/v1/oneship/shipments/${shipmentId}/readiness`),
+          fetch(`${API_URL}/api/v1/oneship/shipments/${shipmentId}/sla`).catch(() => null),
+        ]);
+
+        const readinessJson = await readinessRes.json();
+        if (!readinessRes.ok || readinessJson.error) {
+          throw new Error(readinessJson.error || 'Failed to load shipment readiness');
         }
-        setReadiness(json.data);
+        setReadiness(readinessJson.data);
         setError(null);
+
+        if (slaRes && slaRes.ok) {
+          const slaJson = await slaRes.json().catch(() => null);
+          if (slaJson && !slaJson.error) {
+            setSla((slaJson.data ?? slaJson) as OneShipShipmentSla);
+          }
+        }
       } catch (err: any) {
         setError(err?.message || 'Failed to load shipment readiness');
       } finally {
@@ -69,9 +88,37 @@ export function OneShipReadinessCard({
   );
 
   useEffect(() => {
-    loadReadiness(readiness === null);
+    loadReadinessAndSla(readiness === null);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [loadReadiness, refreshKey]);
+  }, [loadReadinessAndSla, refreshKey]);
+
+  const handleEscalateOverdue = async () => {
+    setEscalating(true);
+    try {
+      const res = await fetch(`${API_URL}/api/v1/oneship/shipments/${shipmentId}/sla/escalate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || json.error) {
+        throw new Error(json.error || 'Failed to escalate overdue SLA items');
+      }
+      const escalatedCount =
+        json.data?.escalatedCount ?? json.escalatedCount ?? json.data?.escalated?.length;
+      toast.success(
+        typeof escalatedCount === 'number'
+          ? `Escalated ${escalatedCount} overdue SLA item${escalatedCount === 1 ? '' : 's'}`
+          : 'Overdue SLA items escalated',
+      );
+      await loadReadinessAndSla(false);
+      onSlaEscalated?.();
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to escalate overdue SLA items');
+    } finally {
+      setEscalating(false);
+    }
+  };
 
   if (loading && !readiness) {
     return (
@@ -117,6 +164,20 @@ export function OneShipReadinessCard({
     : Array.isArray(raw.missingMandatoryDocs)
       ? raw.missingMandatoryDocs
       : [];
+
+  const rawCompliance =
+    sla?.compliancePercent ?? sla?.slaCompliancePercent ?? sla?.complianceRate ?? null;
+  const slaCompliancePct =
+    typeof rawCompliance === 'number' && !Number.isNaN(rawCompliance)
+      ? Math.max(0, Math.min(100, Math.round(rawCompliance)))
+      : null;
+  const slaOverdueCount = Number(sla?.overdueCount ?? sla?.overdueTasks ?? 0);
+  const rawAvgResolution =
+    sla?.avgResolutionMinutes ?? sla?.averageResolutionMinutes ?? sla?.avgResolutionMins ?? null;
+  const avgResolutionMinutes =
+    typeof rawAvgResolution === 'number' && !Number.isNaN(rawAvgResolution)
+      ? Math.max(0, Math.round(rawAvgResolution))
+      : null;
 
   return (
     <Card>
@@ -191,6 +252,63 @@ export function OneShipReadinessCard({
             </Badge>
           )}
         </div>
+
+        {/* Compact SLA & Escalation Strip */}
+        {sla && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-border bg-muted/20 px-3 py-2 text-xs">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="flex items-center gap-1 font-medium text-muted-foreground">
+                <Clock className="h-3.5 w-3.5 text-primary" />
+                SLA
+              </span>
+              <Badge
+                variant={
+                  slaCompliancePct === null
+                    ? 'secondary'
+                    : slaCompliancePct >= 90
+                      ? 'success'
+                      : slaCompliancePct >= 70
+                        ? 'warning'
+                        : 'destructive'
+                }
+                className="tabular-nums"
+              >
+                SLA Compliance: {slaCompliancePct !== null ? `${slaCompliancePct}%` : '—'}
+              </Badge>
+              <Badge
+                variant={slaOverdueCount > 0 ? 'destructive' : 'secondary'}
+                className="tabular-nums"
+              >
+                Overdue: {slaOverdueCount}
+              </Badge>
+              <Badge variant="outline" className="tabular-nums">
+                Avg Resolution: {avgResolutionMinutes !== null ? `${avgResolutionMinutes}m` : '—'}
+              </Badge>
+            </div>
+            {slaOverdueCount > 0 && (
+              <Button
+                type="button"
+                size="sm"
+                variant="destructive"
+                className="h-7 gap-1.5 px-2.5 text-xs"
+                disabled={escalating}
+                onClick={handleEscalateOverdue}
+              >
+                {escalating ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    Escalating...
+                  </>
+                ) : (
+                  <>
+                    <BellRing className="h-3.5 w-3.5" />
+                    Escalate Overdue
+                  </>
+                )}
+              </Button>
+            )}
+          </div>
+        )}
 
         {/* Collapsible 5-item Readiness Checklist */}
         {checklistOpen && checks.length > 0 && (

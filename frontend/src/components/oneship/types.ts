@@ -81,7 +81,14 @@ export interface OneShipDocumentVersion {
   documentType: OneShipDocumentType | string;
   version: number;
   isLatest: boolean;
-  approvalStatus: 'UNVERIFIED' | 'APPROVED' | 'REJECTED' | string;
+  approvalStatus:
+    | 'UNVERIFIED'
+    | 'APPROVED'
+    | 'REJECTED'
+    | 'CHANGES_REQUESTED'
+    | 'QUARANTINED'
+    | string;
+  approvalNotes?: string | null;
   approvedBy?: string | null;
   approvedAt?: string | null;
   uploadedByOrgId?: string | null;
@@ -376,6 +383,44 @@ export interface OneShipShipmentReadiness extends OneShipReadinessSummaryCounts 
   summary?: OneShipReadinessSummaryCounts;
 }
 
+export interface OneShipShipmentSla {
+  shipmentId?: string;
+  compliancePercent?: number | null;
+  slaCompliancePercent?: number | null;
+  complianceRate?: number | null;
+  overdueCount?: number;
+  overdueTasks?: number;
+  avgResolutionMinutes?: number | null;
+  averageResolutionMinutes?: number | null;
+  avgResolutionMins?: number | null;
+  totalTracked?: number;
+  escalatedCount?: number;
+}
+
+export interface OneShipAssistantCitation {
+  id?: string;
+  documentId?: string;
+  documentVersionId?: string;
+  documentType?: string | null;
+  fileName?: string | null;
+  version?: number | null;
+  page?: number | null;
+  sourcePage?: number | null;
+  snippet?: string | null;
+  sourceSnippet?: string | null;
+}
+
+export interface OneShipAssistantResponse {
+  question?: string;
+  answer: string;
+  uncertain?: boolean;
+  citations?: OneShipAssistantCitation[];
+  sources?: OneShipAssistantCitation[];
+  model?: string | null;
+  durationMs?: number | null;
+  answeredAt?: string;
+}
+
 export type BadgeTone =
   | 'default'
   | 'secondary'
@@ -440,14 +485,33 @@ export function jobStatusVariant(status?: string | null): BadgeTone {
 }
 
 export function approvalStatusVariant(status?: string | null): BadgeTone {
-  switch (status) {
+  switch (status?.toUpperCase()) {
     case 'APPROVED':
       return 'success';
     case 'REJECTED':
+    case 'QUARANTINED':
       return 'destructive';
+    case 'CHANGES_REQUESTED':
     case 'UNVERIFIED':
     default:
       return 'warning';
+  }
+}
+
+export function formatApprovalStatus(status?: string | null): string {
+  switch (status?.toUpperCase()) {
+    case 'APPROVED':
+      return 'Approved';
+    case 'REJECTED':
+      return 'Rejected';
+    case 'CHANGES_REQUESTED':
+      return 'Changes Requested';
+    case 'QUARANTINED':
+      return 'Quarantined';
+    case 'UNVERIFIED':
+      return 'Unverified';
+    default:
+      return status ? status.replace(/_/g, ' ') : 'Unverified';
   }
 }
 

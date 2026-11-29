@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  Bot,
   Download,
   FileText,
   Handshake,
@@ -21,6 +22,7 @@ import { OneShipDiscrepanciesTab } from './OneShipDiscrepanciesTab';
 import { OneShipTasksTimelineTab } from './OneShipTasksTimelineTab';
 import { OneShipPartnersTab } from './OneShipPartnersTab';
 import { OneShipReadinessCard } from './OneShipReadinessCard';
+import { OneShipAssistantTab } from './OneShipAssistantTab';
 import { OneShipShipmentSummary, formatPartnerRole } from './types';
 
 interface OneShipShipmentPanelProps {
@@ -31,7 +33,9 @@ const FULL_COLLAB_ROLES = new Set(['OWNER', 'EXPORTER', 'FREIGHT_FORWARDER', 'CU
 const UPLOAD_ROLES = new Set([...FULL_COLLAB_ROLES, 'TRANSPORTER']);
 
 export function OneShipShipmentPanel({ shipmentId }: OneShipShipmentPanelProps) {
-  const [subTab, setSubTab] = useState<'documents' | 'discrepancies' | 'tasks' | 'partners'>('documents');
+  const [subTab, setSubTab] = useState<
+    'documents' | 'discrepancies' | 'tasks' | 'partners' | 'assistant'
+  >('documents');
   const [summary, setSummary] = useState<OneShipShipmentSummary | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -178,11 +182,17 @@ export function OneShipShipmentPanel({ shipmentId }: OneShipShipmentPanelProps) 
         </div>
       </div>
 
-      <OneShipReadinessCard shipmentId={shipmentId} refreshKey={refreshKey} />
+      <OneShipReadinessCard
+        shipmentId={shipmentId}
+        refreshKey={refreshKey}
+        onSlaEscalated={triggerRefresh}
+      />
 
       <Tabs
         value={subTab}
-        onValueChange={(v) => setSubTab(v as 'documents' | 'discrepancies' | 'tasks' | 'partners')}
+        onValueChange={(v) =>
+          setSubTab(v as 'documents' | 'discrepancies' | 'tasks' | 'partners' | 'assistant')
+        }
       >
         <TabsList className="flex w-full justify-start overflow-x-auto">
           <TabsTrigger value="documents" className="gap-1.5">
@@ -215,6 +225,10 @@ export function OneShipShipmentPanel({ shipmentId }: OneShipShipmentPanelProps) 
                 {partnerCount}
               </Badge>
             )}
+          </TabsTrigger>
+          <TabsTrigger value="assistant" className="gap-1.5">
+            <Bot className="h-3.5 w-3.5" />
+            AI Assistant
           </TabsTrigger>
         </TabsList>
 
@@ -256,6 +270,10 @@ export function OneShipShipmentPanel({ shipmentId }: OneShipShipmentPanelProps) 
             onPartnerInvited={triggerRefresh}
             onPartnerRevoked={triggerRefresh}
           />
+        </TabsContent>
+
+        <TabsContent value="assistant" className="mt-4">
+          <OneShipAssistantTab shipmentId={shipmentId} />
         </TabsContent>
       </Tabs>
     </div>

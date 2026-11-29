@@ -11,7 +11,9 @@ import {
   Fingerprint,
   GitCompare,
   Loader2,
+  MessageSquareWarning,
   RefreshCw,
+  ShieldAlert,
   ShieldCheck,
   Sparkles,
   Upload,
@@ -56,6 +58,7 @@ import {
   OneShipDocumentVersion,
   approvalStatusVariant,
   diffChangeTypeVariant,
+  formatApprovalStatus,
   formatDocumentType,
   formatFieldValue,
   formatFileSize,
@@ -154,6 +157,15 @@ export function OneShipDocumentsTab({
   // Verification & download busy state
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
+
+  // Reject / Request Changes reason modal
+  const [reviewDialogTarget, setReviewDialogTarget] = useState<{
+    docId: string;
+    status: 'REJECTED' | 'CHANGES_REQUESTED';
+    fileName: string;
+    version: number;
+  } | null>(null);
+  const [reviewNotes, setReviewNotes] = useState('');
 
   // Live 1-second clock for active job elapsed timers
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
@@ -333,13 +345,23 @@ export function OneShipDocumentsTab({
     }
   };
 
-  const handleVerify = async (docVersionId: string, status: 'APPROVED' | 'REJECTED') => {
+  const handleVerify = async (
+    docVersionId: string,
+    status: 'APPROVED' | 'REJECTED' | 'CHANGES_REQUESTED',
+    notes?: string,
+  ): Promise<boolean> => {
     setVerifyingId(docVersionId);
     try {
+      const payload: { status: 'APPROVED' | 'REJECTED' | 'CHANGES_REQUESTED'; notes?: string } = {
+        status,
+      };
+      if (notes && notes.trim().length > 0) {
+        payload.notes = notes.trim();
+      }
       const res = await fetch(`${API_URL}/api/v1/oneship/documents/${docVersionId}/verify`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ status }),
+        body: JSON.stringify(payload),
       });
       const json = await res.json();
       if (!res.ok || json.error) {
@@ -348,18 +370,41 @@ export function OneShipDocumentsTab({
       toast.success(
         status === 'APPROVED'
           ? 'Document verified and approved'
-          : 'Document marked rejected',
+          : status === 'CHANGES_REQUESTED'
+            ? 'Changes requested on document'
+            : 'Document marked rejected',
       );
       await loadDocuments(false);
       onDocumentsChanged?.();
+      return true;
     } catch (err: any) {
       toast.error(err?.message || 'Verification failed');
+      return false;
     } finally {
       setVerifyingId(null);
     }
   };
 
+  const handleSubmitReviewDecision = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!reviewDialogTarget) return;
+    const trimmed = reviewNotes.trim();
+    if (trimmed.length < 5) {
+      toast.error('Please enter a reason of at least 5 characters.');
+      return;
+    }
+    const ok = await handleVerify(reviewDialogTarget.docId, reviewDialogTarget.status, trimmed);
+    if (ok) {
+      setReviewDialogTarget(null);
+      setReviewNotes('');
+    }
+  };
+
   const handleDownloadDocument = async (doc: OneShipDocumentVersion) => {
+    if (doc.approvalStatus?.toUpperCase() === 'QUARANTINED') {
+      toast.error('Quarantined documents cannot be downloaded.');
+      return;
+    }
     setDownloadingId(doc.id);
     try {
       const res = await fetch(`${API_URL}/api/v1/oneship/documents/${doc.id}/download`);
@@ -743,20 +788,29 @@ export function OneShipDocumentsTab({
                   const isExpanded = expandedIds.has(doc.id);
                   const extraction = doc.extractionResult;
                   const fieldsEntries = extraction?.fields ? Object.entries(extraction.fields) : [];
+                  const normalizedApproval = doc.approvalStatus?.toUpperCase() || 'UNVERIFIED';
+                  const isQuarantined = normalizedApproval === 'QUARANTINED';
                   const isApprovedAndVerified =
-                    doc.approvalStatus === 'APPROVED' &&
+                    !isQuarantined &&
+                    normalizedApproval === 'APPROVED' &&
                     (!extraction || extraction.verificationStatus === 'VERIFIED');
                   const isVerified =
-                    isApprovedAndVerified ||
-                    doc.approvalStatus === 'APPROVED' ||
-                    extraction?.verificationStatus === 'VERIFIED';
+                    !isQuarantined &&
+                    (isApprovedAndVerified ||
+                      normalizedApproval === 'APPROVED' ||
+                      extraction?.verificationStatus === 'VERIFIED');
                   const verifiedByLabel = extraction?.verifiedBy || doc.approvedBy;
                   const sha256 = doc.sha256 || doc.attachment?.sha256 || null;
+                  const docFileName = doc.attachment?.fileName || 'Document';
 
                   return (
                     <div
                       key={doc.id}
-                      className="rounded-lg border border-border bg-card/50 p-3.5 transition-colors"
+                      className={`rounded-lg border p-3.5 transition-colors ${
+                        isQuarantined
+                          ? 'border-destructive/40 bg-destructive/5'
+                          : 'border-border bg-card/50'
+                      }`}
                     >
                       <div className="flex flex-wrap items-center justify-between gap-3">
                         <div className="flex flex-wrap items-center gap-2">
@@ -764,9 +818,7 @@ export function OneShipDocumentsTab({
                             v{doc.version}
                           </Badge>
                           {doc.isLatest && <Badge variant="default">Latest</Badge>}
-                          <span className="text-sm font-medium">
-                            {doc.attachment?.fileName || 'Document'}
-                          </span>
+                          <span className="text-sm font-medium">{docFileName}</span>
                           {doc.attachment?.fileSize ? (
                             <span className="text-xs text-muted-foreground">
                               ({formatFileSize(doc.attachment.fileSize)})
@@ -782,12 +834,17 @@ export function OneShipDocumentsTab({
                               SHA-256: {sha256.slice(0, 12)}…
                             </Badge>
                           )}
-                          {!isApprovedAndVerified && (
-                            <Badge variant={approvalStatusVariant(doc.approvalStatus)}>
-                              {doc.approvalStatus === 'UNVERIFIED'
-                                ? 'Unverified'
-                                : doc.approvalStatus}
+                          {isQuarantined ? (
+                            <Badge variant="destructive" className="gap-1 font-medium">
+                              <ShieldAlert className="h-3 w-3" />
+                              Quarantined
                             </Badge>
+                          ) : (
+                            !isApprovedAndVerified && (
+                              <Badge variant={approvalStatusVariant(doc.approvalStatus)}>
+                                {formatApprovalStatus(doc.approvalStatus)}
+                              </Badge>
+                            )
                           )}
                           {doc.job && (
                             <Badge variant={jobStatusVariant(doc.job.status)} className="gap-1">
@@ -810,52 +867,94 @@ export function OneShipDocumentsTab({
                             <Clock className="h-3 w-3" />
                             {formatTimestamp(doc.createdAt)}
                           </span>
-                          {isApprovedAndVerified ? (
-                            <Badge variant="success" className="gap-1">
-                              <ShieldCheck className="h-3.5 w-3.5" />
-                              {verifiedByLabel ? `Verified by ${verifiedByLabel}` : 'Verified'}
-                            </Badge>
-                          ) : (
-                            canVerify && (
+                          {!isQuarantined &&
+                            (isApprovedAndVerified ? (
+                              <Badge variant="success" className="gap-1">
+                                <ShieldCheck className="h-3.5 w-3.5" />
+                                {verifiedByLabel ? `Verified by ${verifiedByLabel}` : 'Verified'}
+                              </Badge>
+                            ) : (
+                              canVerify && (
+                                <Button
+                                  size="sm"
+                                  variant="outline"
+                                  disabled={verifyingId === doc.id}
+                                  onClick={() => handleVerify(doc.id, 'APPROVED')}
+                                >
+                                  {verifyingId === doc.id ? (
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                  ) : (
+                                    <CheckCircle2 className="h-3.5 w-3.5 text-success" />
+                                  )}
+                                  Verify &amp; Approve
+                                </Button>
+                              )
+                            ))}
+                          {!isQuarantined &&
+                            canVerify &&
+                            normalizedApproval !== 'CHANGES_REQUESTED' && (
                               <Button
                                 size="sm"
-                                variant="outline"
+                                variant="ghost"
                                 disabled={verifyingId === doc.id}
-                                onClick={() => handleVerify(doc.id, 'APPROVED')}
+                                onClick={() => {
+                                  setReviewDialogTarget({
+                                    docId: doc.id,
+                                    status: 'CHANGES_REQUESTED',
+                                    fileName: docFileName,
+                                    version: doc.version,
+                                  });
+                                  setReviewNotes('');
+                                }}
                               >
-                                {verifyingId === doc.id ? (
-                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                                ) : (
-                                  <CheckCircle2 className="h-3.5 w-3.5 text-success" />
-                                )}
-                                Verify &amp; Approve
+                                <MessageSquareWarning className="h-3.5 w-3.5 text-warning" />
+                                Request Changes
                               </Button>
-                            )
-                          )}
-                          {canVerify && doc.approvalStatus !== 'REJECTED' && (
+                            )}
+                          {!isQuarantined && canVerify && normalizedApproval !== 'REJECTED' && (
                             <Button
                               size="sm"
                               variant="ghost"
                               disabled={verifyingId === doc.id}
-                              onClick={() => handleVerify(doc.id, 'REJECTED')}
+                              onClick={() => {
+                                setReviewDialogTarget({
+                                  docId: doc.id,
+                                  status: 'REJECTED',
+                                  fileName: docFileName,
+                                  version: doc.version,
+                                });
+                                setReviewNotes('');
+                              }}
                             >
                               <XCircle className="h-3.5 w-3.5 text-destructive" />
                               Reject
                             </Button>
                           )}
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            disabled={downloadingId === doc.id}
-                            onClick={() => handleDownloadDocument(doc)}
-                          >
-                            {downloadingId === doc.id ? (
-                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                            ) : (
-                              <Download className="h-3.5 w-3.5" />
-                            )}
-                            Download
-                          </Button>
+                          {!isQuarantined ? (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={downloadingId === doc.id}
+                              onClick={() => handleDownloadDocument(doc)}
+                            >
+                              {downloadingId === doc.id ? (
+                                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                              ) : (
+                                <Download className="h-3.5 w-3.5" />
+                              )}
+                              Download
+                            </Button>
+                          ) : (
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled
+                              title="Download disabled: document is quarantined for security review"
+                            >
+                              <ShieldAlert className="h-3.5 w-3.5 text-destructive" />
+                              Download Disabled
+                            </Button>
+                          )}
                           <Button
                             size="sm"
                             variant="ghost"
@@ -874,6 +973,40 @@ export function OneShipDocumentsTab({
                           </Button>
                         </div>
                       </div>
+
+                      {isQuarantined && (
+                        <div className="mt-2.5 flex items-center gap-2 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
+                          <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+                          <span>
+                            Security quarantine active — download and approval are disabled for this
+                            document version.
+                            {doc.approvalNotes ? ` Reason: ${doc.approvalNotes}` : ''}
+                          </span>
+                        </div>
+                      )}
+
+                      {!isQuarantined &&
+                        doc.approvalNotes &&
+                        (normalizedApproval === 'REJECTED' ||
+                          normalizedApproval === 'CHANGES_REQUESTED') && (
+                          <div
+                            className={`mt-2.5 flex items-center gap-2 rounded-md border px-3 py-2 text-xs ${
+                              normalizedApproval === 'REJECTED'
+                                ? 'border-destructive/30 bg-destructive/10 text-destructive'
+                                : 'border-warning/30 bg-warning/10 text-warning'
+                            }`}
+                          >
+                            <MessageSquareWarning className="h-3.5 w-3.5 shrink-0" />
+                            <span>
+                              <span className="font-semibold">
+                                {normalizedApproval === 'REJECTED'
+                                  ? 'Rejection reason:'
+                                  : 'Requested changes:'}
+                              </span>{' '}
+                              {doc.approvalNotes}
+                            </span>
+                          </div>
+                        )}
 
                       {doc.job && ACTIVE_JOB_STATUSES.has(doc.job.status) && (
                         <div
@@ -1082,6 +1215,98 @@ export function OneShipDocumentsTab({
               )}
             </Button>
           </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      {/* Reject / Request Changes Reason Dialog */}
+      <Dialog
+        open={Boolean(reviewDialogTarget)}
+        onOpenChange={(open) => {
+          if (!open) {
+            setReviewDialogTarget(null);
+            setReviewNotes('');
+          }
+        }}
+      >
+        <DialogContent className="sm:max-w-md">
+          <form onSubmit={handleSubmitReviewDecision}>
+            <DialogHeader>
+              <DialogTitle className="flex items-center gap-2">
+                {reviewDialogTarget?.status === 'REJECTED' ? (
+                  <>
+                    <XCircle className="h-4 w-4 text-destructive" />
+                    Reject Document
+                  </>
+                ) : (
+                  <>
+                    <MessageSquareWarning className="h-4 w-4 text-warning" />
+                    Request Changes
+                  </>
+                )}
+              </DialogTitle>
+              <DialogDescription>
+                Provide a reason for{' '}
+                {reviewDialogTarget?.status === 'REJECTED' ? 'rejecting' : 'requesting changes on'}{' '}
+                <span className="font-medium text-foreground">
+                  {reviewDialogTarget?.fileName} (v{reviewDialogTarget?.version})
+                </span>
+                . Minimum 5 characters required.
+              </DialogDescription>
+            </DialogHeader>
+            <div className="space-y-2 py-3">
+              <Label htmlFor="oneship-review-notes">Reason / Notes</Label>
+              <textarea
+                id="oneship-review-notes"
+                rows={3}
+                required
+                minLength={5}
+                value={reviewNotes}
+                onChange={(e) => setReviewNotes(e.target.value)}
+                placeholder={
+                  reviewDialogTarget?.status === 'REJECTED'
+                    ? 'Explain why this document version is rejected...'
+                    : 'Describe the specific changes needed before approval...'
+                }
+                className="flex min-h-[84px] w-full rounded-md border border-input bg-background px-3 py-2 text-sm text-foreground placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+              />
+              <p className="text-xs text-muted-foreground">
+                {reviewNotes.trim().length < 5
+                  ? `At least 5 characters required (${reviewNotes.trim().length}/5)`
+                  : 'Reason meets minimum length requirement.'}
+              </p>
+            </div>
+            <DialogFooter>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => {
+                  setReviewDialogTarget(null);
+                  setReviewNotes('');
+                }}
+              >
+                Cancel
+              </Button>
+              <Button
+                type="submit"
+                variant={reviewDialogTarget?.status === 'REJECTED' ? 'destructive' : 'default'}
+                disabled={
+                  reviewNotes.trim().length < 5 ||
+                  verifyingId === reviewDialogTarget?.docId
+                }
+              >
+                {verifyingId === reviewDialogTarget?.docId ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    Submitting...
+                  </>
+                ) : reviewDialogTarget?.status === 'REJECTED' ? (
+                  'Confirm Reject'
+                ) : (
+                  'Submit Request Changes'
+                )}
+              </Button>
+            </DialogFooter>
+          </form>
         </DialogContent>
       </Dialog>
     </div>
