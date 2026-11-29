@@ -24,6 +24,7 @@ import { PgBossEventBus } from './events/PgBossEventBus.js';
 import { registerEventHandlers } from './events/registerHandlers.js';
 import { QUEUES } from './queue/events.js';
 import { createInboundWebhookWorker } from './workers/inboundWebhookWorker.js';
+import { createDocumentProcessingWorker } from './workers/documentProcessingWorker.js';
 import { IEmailService } from './services/IEmailService.js';
 import { SmtpEmailService } from './services/SmtpEmailService.js';
 import { ConsoleEmailService } from './services/ConsoleEmailService.js';
@@ -200,7 +201,12 @@ async function startWorker() {
       QUEUES.INBOUND_WEBHOOK,
       createInboundWebhookWorker(prisma, deliveryService, arrivalCriteriaService, eventBus),
     );
-    console.log('[Worker] Integration workers registered');
+    const docStorageProvider = container.resolve<IBinaryStorageProvider>(TOKENS.IBinaryStorageProvider);
+    await queue.subscribe(
+      QUEUES.DOCUMENT_PROCESSING,
+      createDocumentProcessingWorker(prisma, docStorageProvider),
+    );
+    console.log('[Worker] Integration workers registered (inbound webhook, document processing)');
   }
 
   // Graceful shutdown

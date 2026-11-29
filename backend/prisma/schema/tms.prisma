@@ -126,6 +126,15 @@ model Shipment {
   // Public sharing
   shareLinks ShipmentShareLink[]
 
+  // OneShip collaboration & document intelligence
+  partners                  ShipmentPartner[]
+  externalReferences        ShipmentExternalReference[]
+  documentVersions          DocumentVersion[]
+  documentProcessingJobs    DocumentProcessingJob[]
+  documentExtractionResults DocumentExtractionResult[]
+  documentDiscrepancies     DocumentDiscrepancy[]
+  integrationEvents         IntegrationEvent[]
+
   consolidationShipment ConsolidationShipment?
   @@index([customerId])
   @@index([status])
@@ -2704,4 +2713,162 @@ model ShipmentShareAccess {
   createdAt   DateTime          @default(now())
 
   @@index([shareLinkId, createdAt])
+}
+
+// ─── OneShip Collaboration & Document Intelligence Models ────────────────────
+
+model ShipmentPartner {
+  id           String    @id @default(uuid())
+  orgId        String
+  shipmentId   String
+  shipment     Shipment  @relation(fields: [shipmentId], references: [id], onDelete: Cascade)
+  partnerOrgId String
+  partnerRole  String
+  status       String    @default("INVITED")
+  invitedBy    String?
+  invitedEmail String?
+  acceptedAt   DateTime?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  @@unique([shipmentId, partnerOrgId])
+  @@index([orgId])
+  @@index([partnerOrgId])
+}
+
+model ShipmentExternalReference {
+  id         String   @id @default(uuid())
+  orgId      String
+  shipmentId String
+  shipment   Shipment @relation(fields: [shipmentId], references: [id], onDelete: Cascade)
+  refType    String
+  refValue   String
+  source     String?
+  createdAt  DateTime @default(now())
+
+  @@unique([orgId, refType, refValue])
+  @@index([shipmentId])
+}
+
+model DocumentVersion {
+  id              String     @id @default(uuid())
+  orgId           String
+  shipmentId      String
+  shipment        Shipment   @relation(fields: [shipmentId], references: [id], onDelete: Cascade)
+  attachmentId    String
+  attachment      Attachment @relation(fields: [attachmentId], references: [id], onDelete: Cascade)
+  documentGroupId String
+  documentType    String
+  version         Int        @default(1)
+  isLatest        Boolean    @default(true)
+  uploadedByOrgId String
+  uploadedBy      String?
+  approvalStatus  String     @default("UNVERIFIED")
+  approvedBy      String?
+  approvedAt      DateTime?
+  createdAt       DateTime   @default(now())
+  updatedAt       DateTime   @updatedAt
+
+  processingJobs    DocumentProcessingJob[]
+  extractionResults DocumentExtractionResult[]
+
+  @@index([orgId, shipmentId])
+  @@index([documentGroupId])
+}
+
+model DocumentProcessingJob {
+  id                String          @id @default(uuid())
+  orgId             String
+  shipmentId        String
+  shipment          Shipment        @relation(fields: [shipmentId], references: [id], onDelete: Cascade)
+  documentVersionId String
+  documentVersion   DocumentVersion @relation(fields: [documentVersionId], references: [id], onDelete: Cascade)
+  idempotencyKey    String
+  correlationId     String
+  schemaVersion     String          @default("logistics-v1")
+  status            String          @default("QUEUED")
+  attempts          Int             @default(0)
+  maxAttempts       Int             @default(3)
+  errorCode         String?
+  errorMessage      String?
+  startedAt         DateTime?
+  completedAt       DateTime?
+  createdAt         DateTime        @default(now())
+  updatedAt         DateTime        @updatedAt
+
+  extractionResult DocumentExtractionResult?
+
+  @@unique([orgId, idempotencyKey])
+  @@index([orgId, shipmentId])
+  @@index([documentVersionId])
+}
+
+model DocumentExtractionResult {
+  id                 String                @id @default(uuid())
+  orgId              String
+  shipmentId         String
+  shipment           Shipment              @relation(fields: [shipmentId], references: [id], onDelete: Cascade)
+  documentVersionId  String
+  documentVersion    DocumentVersion       @relation(fields: [documentVersionId], references: [id], onDelete: Cascade)
+  jobId              String                @unique
+  job                DocumentProcessingJob @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  documentType       String
+  schemaVersion      String
+  fields             Json
+  warnings           Json
+  model              String?
+  durationMs         Int?
+  isCachedFallback   Boolean               @default(false)
+  verificationStatus String                @default("UNVERIFIED")
+  verifiedBy         String?
+  verifiedAt         DateTime?
+  createdAt          DateTime              @default(now())
+  updatedAt          DateTime              @updatedAt
+
+  @@index([orgId, shipmentId])
+  @@index([documentVersionId])
+}
+
+model DocumentDiscrepancy {
+  id                String    @id @default(uuid())
+  orgId             String
+  shipmentId        String
+  shipment          Shipment  @relation(fields: [shipmentId], references: [id], onDelete: Cascade)
+  documentIds       String[]
+  fieldName         String
+  discrepancyType   String
+  valueA            String?
+  valueB            String?
+  valueShipment     String?
+  severity          String
+  explanation       String
+  recommendedAction String?
+  reviewStatus      String    @default("OPEN")
+  correctionTaskId  String?
+  resolvedBy        String?
+  resolvedAt        DateTime?
+  createdAt         DateTime  @default(now())
+  updatedAt         DateTime  @updatedAt
+
+  @@index([orgId, shipmentId])
+}
+
+model IntegrationEvent {
+  id                 String    @id @default(uuid())
+  orgId              String
+  apiKeyId           String?
+  source             String
+  externalShipmentId String?
+  shipmentId         String?
+  shipment           Shipment? @relation(fields: [shipmentId], references: [id], onDelete: SetNull)
+  eventType          String
+  idempotencyKey     String
+  rawPayload         Json
+  normalizedPayload  Json?
+  status             String    @default("RECEIVED")
+  errorMessage       String?
+  receivedAt         DateTime  @default(now())
+
+  @@unique([orgId, idempotencyKey])
+  @@index([orgId, shipmentId])
 }

@@ -3,7 +3,16 @@ export const QUEUES = {
   OUTBOUND_TRACKING: 'outbound.tracking',
   INBOUND_WEBHOOK: 'inbound.webhook',
   DOCUMENT_GENERATION: 'document.generation',
+  DOCUMENT_PROCESSING: 'document.processing',
 } as const;
+
+export interface DocumentProcessingQueuePayload {
+  jobId: string;
+  orgId: string;
+  shipmentId: string;
+  documentVersionId: string;
+  correlationId: string;
+}
 
 export type DocumentGenerationKind = 'bol' | 'labels' | 'customs' | 'rate_confirmation';
 

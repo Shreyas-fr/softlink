@@ -530,6 +530,8 @@ model Attachment {
   createdAt          DateTime  @default(now())
   updatedAt          DateTime  @updatedAt
 
+  documentVersions DocumentVersion[]
+
   @@index([orgId, entityType, entityId])
   @@index([createdAt])
   @@index([retentionExpiresAt])

@@ -12,6 +12,8 @@ import { IQueueAdapter } from './queue/IQueueAdapter.js';
 import { QUEUES } from './queue/events.js';
 import { createInboundWebhookWorker } from './workers/inboundWebhookWorker.js';
 import { createDocumentGenerationWorker } from './workers/documentGenerationWorker.js';
+import { createDocumentProcessingWorker } from './workers/documentProcessingWorker.js';
+import type { IBinaryStorageProvider } from './storage/IBinaryStorageProvider.js';
 import type { IDocumentGenerationService } from './services/DocumentGenerationService.js';
 import type { IGeneratedDocumentRepository } from './repositories/GeneratedDocumentRepository.js';
 import { createEtaMonitorWorker, registerEtaMonitorSchedule, ETA_MONITOR_QUEUE } from './workers/etaMonitorWorker.js';
@@ -180,6 +182,19 @@ async function start() {
         server.log.info('Document generation worker registered');
       } catch (err) {
         server.log.warn('Document generation worker failed to register: ' + (err as Error).message);
+      }
+
+      // Async OneShip AI document processing worker. Pulls DocQA extraction
+      // off the request path; clients poll /api/v1/oneship/jobs/:jobId.
+      try {
+        const storageProvider = container.resolve<IBinaryStorageProvider>(TOKENS.IBinaryStorageProvider);
+        await queue.subscribe(
+          QUEUES.DOCUMENT_PROCESSING,
+          createDocumentProcessingWorker(server.prisma, storageProvider),
+        );
+        server.log.info('Document processing worker registered');
+      } catch (err) {
+        server.log.warn('Document processing worker failed to register: ' + (err as Error).message);
       }
 
       // ETA Monitor — register cron schedule and worker if routing provider is configured
