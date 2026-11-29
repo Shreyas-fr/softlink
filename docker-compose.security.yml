@@ -1,0 +1,60 @@
+# Production security overlay for OneShip document scanning & isolated AI extraction.
+# Usage: docker compose -f docker-compose.yml -f docker-compose.security.yml up -d
+
+services:
+  clamav:
+    image: clamav/clamav:stable
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 2g
+    networks:
+      - oneship-internal
+    healthcheck:
+      test: ["CMD", "clamdcheck.sh"]
+      interval: 60s
+      timeout: 10s
+      retries: 5
+      start_period: 120s
+
+  ollama-docqa-worker:
+    image: ${OLLAMA_DOCQA_IMAGE:-oneship/ollama-docqa-worker:latest}
+    restart: unless-stopped
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,noexec,nosuid
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 1g
+    cpus: 2.0
+    environment:
+      CLAMAV_HOST: clamav
+      CLAMAV_PORT: "3310"
+      ASPNETCORE_ENVIRONMENT: Production
+    depends_on:
+      clamav:
+        condition: service_healthy
+    networks:
+      - oneship-internal
+
+  backend:
+    environment:
+      CLAMAV_HOST: clamav
+      CLAMAV_PORT: "3310"
+    networks:
+      - default
+      - oneship-internal
+
+  worker:
+    environment:
+      CLAMAV_HOST: clamav
+      CLAMAV_PORT: "3310"
+    networks:
+      - default
+      - oneship-internal
+
+networks:
+  oneship-internal:
+    internal: true

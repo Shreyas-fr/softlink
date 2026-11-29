@@ -69,6 +69,10 @@ import {
   oneshipWebhookPublicRoutes,
   oneshipWebhookAdminRoutes,
 } from '../oneshipWebhooks.js';
+import {
+  oneshipSecurityPublicRoutes,
+  oneshipSecurityAuthenticatedRoutes,
+} from '../oneshipSecurity.js';
 
 /**
  * Registered at the root, outside the JWT scope. These routes are public or authenticate
@@ -95,6 +99,8 @@ export async function registerTmsPublicRoutes(server: FastifyInstance): Promise<
   await server.register(carrierTrackingWebhookRoutes);
   // OneShip webhook ingestion authenticates by X-API-Key; admin routes are in the JWT scope below.
   await server.register(oneshipWebhookPublicRoutes);
+  // OneShip refresh-token rotation endpoint authenticates by refresh token; MFA & issue-refresh are in JWT scope below.
+  await server.register(oneshipSecurityPublicRoutes);
 }
 
 /** Registered inside the JWT scope: an internal user token is required. */
@@ -144,4 +150,5 @@ export async function registerTmsAuthenticatedRoutes(app: FastifyInstance): Prom
   await app.register(oneshipDocumentRoutes);
   await app.register(oneshipCollaborationRoutes);
   await app.register(oneshipWebhookAdminRoutes);
+  await app.register(oneshipSecurityAuthenticatedRoutes);
 }

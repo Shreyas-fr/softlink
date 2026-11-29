@@ -12,6 +12,7 @@ import { assessShipmentReadiness } from '../services/docIntelligence/ReadinessEn
 import { checkAndRecordActorRateLimit } from '../services/docIntelligence/rateLimiter.js';
 import { assessShipmentSla } from '../services/docIntelligence/SlaEscalationEngine.js';
 import { answerShipmentQuestion } from '../services/docIntelligence/ShipmentAssistantService.js';
+import { assessTradeCompliance } from '../services/docIntelligence/TradeComplianceEngine.js';
 import { extractDocumentSha256 } from './oneshipDocuments.js';
 
 const LOGISTICS_V1_DIFF_FIELDS = [
@@ -2491,5 +2492,80 @@ export async function oneshipCollaborationRoutes(server: FastifyInstance) {
     });
 
     return { data: response, error: null };
+  });
+
+  // 25. GET /api/v1/oneship/shipments/:shipmentId/compliance
+  server.get('/api/v1/oneship/shipments/:shipmentId/compliance', {
+    schema: {
+      description: 'Run deterministic pre-shipment trade compliance assessment for the shipment corridor.',
+      tags: ['OneShip Collaboration'],
+      params: {
+        type: 'object',
+        required: ['shipmentId'],
+        properties: {
+          shipmentId: { type: 'string', format: 'uuid' },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    const callerOrgId = req.orgId!;
+    const { shipmentId } = req.params as { shipmentId: string };
+
+    let access: ShipmentAccessResult;
+    try {
+      access = await assertShipmentAccess(server.prisma, {
+        shipmentId,
+        callerOrgId,
+        action: 'read',
+      });
+    } catch (err) {
+      if (err instanceof ShipmentAccessError) {
+        reply.code(err.statusCode);
+        return { data: null, error: err.message };
+      }
+      throw err;
+    }
+
+    const [shipment, documentVersions] = await Promise.all([
+      server.prisma.shipment.findFirst({
+        where: { id: shipmentId, orgId: access.ownerOrgId },
+        include: {
+          origin: { select: { country: true } },
+          destination: { select: { country: true } },
+        },
+      }),
+      server.prisma.documentVersion.findMany({
+        where: { orgId: access.ownerOrgId, shipmentId, isLatest: true },
+        include: {
+          attachment: { select: { fileName: true } },
+          extractionResults: {
+            orderBy: { createdAt: 'desc' },
+            take: 1,
+            select: { fields: true },
+          },
+        },
+        orderBy: [{ createdAt: 'asc' }],
+      }),
+    ]);
+
+    if (!shipment) {
+      reply.code(404);
+      return { data: null, error: 'Shipment not found' };
+    }
+
+    const assessment = assessTradeCompliance({
+      originCountry: shipment.origin?.country ?? null,
+      destinationCountry: shipment.destination?.country ?? null,
+      documents: documentVersions.map((doc) => ({
+        id: doc.id,
+        documentType: doc.documentType,
+        version: doc.version,
+        isLatest: doc.isLatest,
+        fileName: doc.attachment?.fileName ?? null,
+        extractedFields: (doc.extractionResults?.[0]?.fields ?? null) as Record<string, unknown> | null,
+      })),
+    });
+
+    return { data: assessment, error: null };
   });
 }
