@@ -42,13 +42,13 @@ const SAMPLE_PDF_FIXTURES: Record<string, CachedFixtureDefinition> = {
         sourceSnippet: 'Shipment Reference: SHP-MUM-HAM-001',
       },
       exporter: {
-        value: 'Mumbai Precision Exports Pvt Ltd',
+        value: 'Mumbai Precision Exports Pvt Ltd, JNPT Nhava Sheva, Mumbai, India',
         confidence: 0.98,
         sourcePage: 1,
         sourceSnippet: 'Exporter / Seller: Mumbai Precision Exports Pvt Ltd, JNPT Nhava Sheva, Mumbai, India',
       },
       consignee: {
-        value: 'Hamburg Maritime Imports GmbH',
+        value: 'Hamburg Maritime Imports GmbH, HafenCity, Hamburg, Germany',
         confidence: 0.98,
         sourcePage: 1,
         sourceSnippet: 'Consignee / Buyer: Hamburg Maritime Imports GmbH, HafenCity, Hamburg, Germany',
@@ -119,13 +119,13 @@ const SAMPLE_PDF_FIXTURES: Record<string, CachedFixtureDefinition> = {
         sourceSnippet: 'Shipment Reference: SHP-MUM-HAM-001',
       },
       exporter: {
-        value: 'Mumbai Precision Exports Pvt Ltd',
+        value: 'Mumbai Precision Exports Pvt Ltd, JNPT Nhava Sheva, Mumbai, India',
         confidence: 0.98,
         sourcePage: 1,
         sourceSnippet: 'Exporter / Shipper: Mumbai Precision Exports Pvt Ltd, JNPT Nhava Sheva, Mumbai, India',
       },
       consignee: {
-        value: 'Hamburg Maritime Imports GmbH',
+        value: 'Hamburg Maritime Imports GmbH, HafenCity, Hamburg, Germany',
         confidence: 0.98,
         sourcePage: 1,
         sourceSnippet: 'Consignee: Hamburg Maritime Imports GmbH, HafenCity, Hamburg, Germany',
@@ -196,13 +196,13 @@ const SAMPLE_PDF_FIXTURES: Record<string, CachedFixtureDefinition> = {
         sourceSnippet: 'Shipment Reference: SHP-MUM-HAM-001',
       },
       exporter: {
-        value: 'Mumbai Precision Exports Pvt Ltd',
+        value: 'Mumbai Precision Exports Pvt Ltd, JNPT Nhava Sheva, Mumbai, India',
         confidence: 0.98,
         sourcePage: 1,
         sourceSnippet: 'Exporter / Shipper: Mumbai Precision Exports Pvt Ltd, JNPT Nhava Sheva, Mumbai, India',
       },
       consignee: {
-        value: 'Hamburg Maritime Imports GmbH',
+        value: 'Hamburg Maritime Imports GmbH, HafenCity, Hamburg, Germany',
         confidence: 0.98,
         sourcePage: 1,
         sourceSnippet: 'Consignee: Hamburg Maritime Imports GmbH, HafenCity, Hamburg, Germany',

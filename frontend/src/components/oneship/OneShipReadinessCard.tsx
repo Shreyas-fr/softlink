@@ -13,6 +13,8 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
 import {
+  OneShipReadinessCheck,
+  OneShipReadinessStatus,
   OneShipShipmentReadiness,
   formatDocumentType,
   formatReadinessStatus,
@@ -98,8 +100,8 @@ export function OneShipReadinessCard({
   const raw = readiness as any;
   const score = Math.max(0, Math.min(100, Math.round(raw.readinessScore ?? raw.score ?? 0)));
   const status: OneShipReadinessStatus = raw.overallStatus || raw.status || 'BLOCKED';
-  const checks = Array.isArray(raw.checks) ? raw.checks : [];
-  const passedCount = checks.filter((c: any) => c.passed).length;
+  const checks: OneShipReadinessCheck[] = Array.isArray(raw.checks) ? raw.checks : [];
+  const passedCount = checks.filter((c) => c.passed).length;
 
   const vp = raw.verificationProgress ?? {};
   const toCount = (val: unknown): number =>
