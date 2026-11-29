@@ -80,10 +80,67 @@ export function OneShipReadinessCard({
   const [sla, setSla] = useState<OneShipShipmentSla | null>(null);
   const [compliance, setCompliance] = useState<OneShipShipmentCompliance | null>(null);
   const [escalating, setEscalating] = useState(false);
+  const [savingSnapshot, setSavingSnapshot] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [checklistOpen, setChecklistOpen] = useState(true);
   const [complianceOpen, setComplianceOpen] = useState(false);
+
+  const handleSaveComplianceSnapshot = async () => {
+    setSavingSnapshot(true);
+    try {
+      const res = await fetch(`${API_URL}/api/v1/oneship/shipments/${shipmentId}/compliance/evaluate`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || json.error) {
+        throw new Error(json.error || 'Failed to save compliance snapshot');
+      }
+      const snapId = json.data?.snapshot?.id;
+      toast.success(
+        snapId
+          ? `Immutable compliance snapshot saved (${String(snapId).slice(0, 8)}…)`
+          : 'Immutable compliance snapshot saved',
+      );
+      await loadReadinessAndSla(false);
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to save compliance snapshot');
+    } finally {
+      setSavingSnapshot(false);
+    }
+  };
+
+  const handleRecordOverride = async (ruleId: string, label: string) => {
+    const justification = window.prompt(
+      `Enter mandatory justification (min 15 chars) to waive/acknowledge "${label}" (${ruleId}). Original finding will be preserved in audit history:`,
+    );
+    if (!justification) return;
+    if (justification.trim().length < 15) {
+      toast.error('Justification must be at least 15 characters.');
+      return;
+    }
+    try {
+      const res = await fetch(`${API_URL}/api/v1/oneship/shipments/${shipmentId}/compliance/overrides`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ruleId,
+          overrideDecision: 'WAIVED',
+          justification: justification.trim(),
+        }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || json.error) {
+        throw new Error(json.error || 'Failed to record compliance override');
+      }
+      toast.success(`Compliance override recorded for ${ruleId} (original finding preserved)`);
+      await loadReadinessAndSla(false);
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to record compliance override');
+    }
+  };
 
   const loadReadinessAndSla = useCallback(
     async (isInitial = false) => {
@@ -376,8 +433,13 @@ export function OneShipReadinessCard({
                     {corridorLabel}
                   </Badge>
                 )}
-                <Badge variant={complianceStatusVariant(complianceStatus)}>
-                  {formatComplianceStatus(complianceStatus)}
+                {(compliance as any)?.rulePackId && (
+                  <Badge variant="secondary" className="font-mono text-[10px]">
+                    {(compliance as any).rulePackId}@{(compliance as any).rulePackVersion}
+                  </Badge>
+                )}
+                <Badge variant={complianceStatusVariant((compliance as any)?.overallStatus || complianceStatus)}>
+                  {(compliance as any)?.overallStatus || formatComplianceStatus(complianceStatus)}
                 </Badge>
                 {complianceScore !== null && (
                   <span className="font-mono font-semibold text-foreground tabular-nums">
@@ -386,25 +448,48 @@ export function OneShipReadinessCard({
                 )}
               </div>
 
-              {complianceChecks.length > 0 && (
+              <div className="flex items-center gap-1.5">
                 <Button
                   type="button"
-                  variant="ghost"
+                  variant="outline"
                   size="sm"
-                  className="h-7 gap-1 px-2 text-xs text-muted-foreground"
-                  onClick={() => setComplianceOpen((prev) => !prev)}
-                  aria-expanded={complianceOpen}
+                  className="h-7 gap-1 px-2 text-xs"
+                  disabled={savingSnapshot}
+                  onClick={handleSaveComplianceSnapshot}
                 >
-                  <span>
-                    Checks ({compliancePassedCount}/{complianceChecks.length})
-                  </span>
-                  {complianceOpen ? (
-                    <ChevronUp className="h-3.5 w-3.5" />
+                  {savingSnapshot ? (
+                    <Loader2 className="h-3 w-3 animate-spin" />
                   ) : (
-                    <ChevronDown className="h-3.5 w-3.5" />
+                    <ShieldCheck className="h-3 w-3" />
                   )}
+                  <span>
+                    Save Snapshot
+                    {typeof (compliance as any)?.snapshotCount === 'number' &&
+                    (compliance as any).snapshotCount > 0
+                      ? ` (${(compliance as any).snapshotCount})`
+                      : ''}
+                  </span>
                 </Button>
-              )}
+                {complianceChecks.length > 0 && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-7 gap-1 px-2 text-xs text-muted-foreground"
+                    onClick={() => setComplianceOpen((prev) => !prev)}
+                    aria-expanded={complianceOpen}
+                  >
+                    <span>
+                      Checks ({compliancePassedCount}/{complianceChecks.length})
+                    </span>
+                    {complianceOpen ? (
+                      <ChevronUp className="h-3.5 w-3.5" />
+                    ) : (
+                      <ChevronDown className="h-3.5 w-3.5" />
+                    )}
+                  </Button>
+                )}
+              </div>
             </div>
 
             {complianceOpen && complianceChecks.length > 0 && (
@@ -414,27 +499,61 @@ export function OneShipReadinessCard({
                   const label =
                     check.label || check.title || check.name || check.code || check.key || `Check ${idx + 1}`;
                   const detail = check.detail || check.message || check.recommendation;
+                  const ruleId = check.ruleId || check.code || '';
+                  const findingStatus = ((check as any).status as string | undefined) || (check.passed ? 'PASS' : 'REVIEW_REQUIRED');
+                  const effectiveStatus = ((check as any).effectiveStatus as string | undefined) || findingStatus;
+                  const isOverridden = findingStatus !== effectiveStatus;
                   return (
                     <div
                       key={check.id || check.key || check.code || check.ruleId || `${label}-${idx}`}
                       className="flex items-start gap-2 rounded-md border border-border bg-card/60 px-2.5 py-1.5 text-xs"
                     >
-                      {check.passed ? (
+                      {effectiveStatus === 'PASS' ? (
                         <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-success" />
-                      ) : sev === 'REQUIRED' ? (
+                      ) : effectiveStatus === 'FAIL' ? (
                         <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-destructive" />
                       ) : (
                         <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warning" />
                       )}
                       <div className="min-w-0 flex-1 space-y-0.5">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="font-medium text-foreground">{label}</span>
-                          <Badge
-                            variant={complianceSeverityVariant(sev)}
-                            className="px-1.5 py-0 text-[10px] leading-4"
-                          >
-                            {sev}
-                          </Badge>
+                        <div className="flex flex-wrap items-center justify-between gap-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-medium text-foreground">{label}</span>
+                            <Badge
+                              variant={
+                                effectiveStatus === 'PASS'
+                                  ? 'success'
+                                  : effectiveStatus === 'FAIL'
+                                    ? 'destructive'
+                                    : 'warning'
+                              }
+                              className="px-1.5 py-0 text-[10px] leading-4"
+                            >
+                              {effectiveStatus}
+                            </Badge>
+                            {isOverridden && (
+                              <Badge variant="outline" className="px-1.5 py-0 text-[10px] leading-4">
+                                Orig: {findingStatus} (Waived)
+                              </Badge>
+                            )}
+                            <Badge
+                              variant={complianceSeverityVariant(sev)}
+                              className="px-1.5 py-0 text-[10px] leading-4"
+                            >
+                              {sev}
+                            </Badge>
+                          </div>
+                          {effectiveStatus !== 'PASS' && ruleId && (
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              className="h-5 px-1.5 text-[10px] text-primary"
+                              onClick={() => handleRecordOverride(ruleId, label)}
+                            >
+                              Override
+                            </Button>
+                          )}
                         </div>
                         {detail && <div className="text-muted-foreground">{detail}</div>}
                       </div>

@@ -243,9 +243,17 @@ export default function OneShipSecurityAuditPage() {
       if (!res.ok || json.error) {
         throw new Error(json.error || 'Invalid verification code');
       }
+      const returnedCodes: string[] = Array.isArray(json.data?.recoveryCodes)
+        ? json.data.recoveryCodes
+        : [];
       setMfaEnrollment(null);
       setVerifyCode('');
-      toast.success('TOTP MFA verified and enabled');
+      toast.success(
+        returnedCodes.length > 0
+          ? `TOTP MFA enabled! Save your ${returnedCodes.length} single-use recovery codes (shown once): ${returnedCodes.join(', ')}`
+          : 'TOTP MFA verified and enabled',
+        { duration: 15000 },
+      );
       await Promise.all([loadMfaStatus(), loadOverview(appliedActionFilter, false)]);
     } catch (err: any) {
       toast.error(err?.message || 'Failed to verify MFA code');
