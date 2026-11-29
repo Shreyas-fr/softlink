@@ -2,17 +2,23 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
+  Copy,
   Download,
   FileCheck2,
   Key,
+  KeyRound,
   Loader2,
+  LogOut,
   RefreshCw,
   Search,
   ShieldAlert,
   ShieldCheck,
+  ShieldOff,
+  Smartphone,
   Users,
   X,
 } from 'lucide-react';
+import { toast } from 'sonner';
 
 import { API_URL } from '../../api';
 import { Badge } from '@/components/ui/badge';
@@ -35,6 +41,8 @@ import {
 } from '@/components/ui/table';
 import {
   BadgeTone,
+  OneShipMfaEnrollment,
+  OneShipMfaStatus,
   OneShipPartnerAccessGrant,
   OneShipRejectedWebhook,
   OneShipSecurityAuditLog,
@@ -116,6 +124,32 @@ export default function OneShipSecurityAuditPage() {
   const [actionFilter, setActionFilter] = useState('');
   const [appliedActionFilter, setAppliedActionFilter] = useState('');
 
+  // Account Security (TOTP MFA & Sessions) state
+  const [mfaStatus, setMfaStatus] = useState<OneShipMfaStatus | null>(null);
+  const [mfaLoading, setMfaLoading] = useState(true);
+  const [mfaEnrollment, setMfaEnrollment] = useState<OneShipMfaEnrollment | null>(null);
+  const [mfaEnrolling, setMfaEnrolling] = useState(false);
+  const [verifyCode, setVerifyCode] = useState('');
+  const [mfaVerifying, setMfaVerifying] = useState(false);
+  const [disableCode, setDisableCode] = useState('');
+  const [mfaDisabling, setMfaDisabling] = useState(false);
+  const [revokingSessions, setRevokingSessions] = useState(false);
+
+  const loadMfaStatus = useCallback(async () => {
+    setMfaLoading(true);
+    try {
+      const res = await fetch(`${API_URL}/api/v1/oneship/security/mfa/status`);
+      const json = await res.json().catch(() => null);
+      if (res.ok && json && !json.error) {
+        setMfaStatus((json.data ?? json) as OneShipMfaStatus);
+      }
+    } catch {
+      // Non-blocking: keep overview usable even if MFA status endpoint fails
+    } finally {
+      setMfaLoading(false);
+    }
+  }, []);
+
   const loadOverview = useCallback(
     async (filterValue: string, isInitial = false) => {
       if (isInitial) setLoading(true);
@@ -148,6 +182,10 @@ export default function OneShipSecurityAuditPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [appliedActionFilter, loadOverview]);
 
+  useEffect(() => {
+    loadMfaStatus();
+  }, [loadMfaStatus]);
+
   // Debounce typing in action filter input so server-side ?action= filter stays in sync
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -155,6 +193,126 @@ export default function OneShipSecurityAuditPage() {
     }, 300);
     return () => window.clearTimeout(timer);
   }, [actionFilter]);
+
+  const handleCopyText = async (value: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      toast.success(`${label} copied to clipboard`);
+    } catch {
+      toast.error(`Unable to copy ${label.toLowerCase()}`);
+    }
+  };
+
+  const handleEnrollMfa = async () => {
+    setMfaEnrolling(true);
+    try {
+      const res = await fetch(`${API_URL}/api/v1/oneship/security/mfa/enroll`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || json.error) {
+        throw new Error(json.error || 'Failed to start TOTP MFA enrollment');
+      }
+      setMfaEnrollment((json.data ?? json) as OneShipMfaEnrollment);
+      setVerifyCode('');
+      toast.success('TOTP setup key generated. Enter a 6-digit code from your authenticator app.');
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to start TOTP MFA enrollment');
+    } finally {
+      setMfaEnrolling(false);
+    }
+  };
+
+  const handleVerifyMfa = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const code = verifyCode.trim();
+    if (code.length !== 6) {
+      toast.error('Please enter a 6-digit verification code');
+      return;
+    }
+    setMfaVerifying(true);
+    try {
+      const res = await fetch(`${API_URL}/api/v1/oneship/security/mfa/verify`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || json.error) {
+        throw new Error(json.error || 'Invalid verification code');
+      }
+      setMfaEnrollment(null);
+      setVerifyCode('');
+      toast.success('TOTP MFA verified and enabled');
+      await Promise.all([loadMfaStatus(), loadOverview(appliedActionFilter, false)]);
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to verify MFA code');
+    } finally {
+      setMfaVerifying(false);
+    }
+  };
+
+  const handleDisableMfa = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const code = disableCode.trim();
+    if (code.length !== 6) {
+      toast.error('Please enter a 6-digit code to disable MFA');
+      return;
+    }
+    setMfaDisabling(true);
+    try {
+      const res = await fetch(`${API_URL}/api/v1/oneship/security/mfa/disable`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code }),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || json.error) {
+        throw new Error(json.error || 'Failed to disable MFA');
+      }
+      setDisableCode('');
+      toast.success('TOTP MFA has been disabled');
+      await Promise.all([loadMfaStatus(), loadOverview(appliedActionFilter, false)]);
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to disable MFA');
+    } finally {
+      setMfaDisabling(false);
+    }
+  };
+
+  const handleRevokeSessions = async () => {
+    setRevokingSessions(true);
+    try {
+      const res = await fetch(`${API_URL}/api/v1/oneship/security/revoke-sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const json = await res.json().catch(() => ({}));
+      if (!res.ok || json.error) {
+        throw new Error(json.error || 'Failed to revoke sessions');
+      }
+      const revokedCount = json.data?.revokedCount ?? json.revokedCount;
+      toast.success(
+        typeof revokedCount === 'number'
+          ? `Revoked ${revokedCount} active session${revokedCount === 1 ? '' : 's'}`
+          : 'All active sessions revoked',
+      );
+      await loadOverview(appliedActionFilter, false);
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to revoke sessions');
+    } finally {
+      setRevokingSessions(false);
+    }
+  };
+
+  const mfaEnabled = Boolean(mfaStatus?.enabled ?? mfaStatus?.mfaEnabled ?? false);
+  const setupKey =
+    mfaEnrollment?.secret ?? mfaEnrollment?.base32Secret ?? mfaEnrollment?.setupKey ?? '';
+  const otpauthUri =
+    mfaEnrollment?.otpauthUri ?? mfaEnrollment?.otpauthUrl ?? mfaEnrollment?.uri ?? '';
 
   const data = useMemo(() => normalizeOverview(overview), [overview]);
 
@@ -202,7 +360,10 @@ export default function OneShipSecurityAuditPage() {
           variant="outline"
           size="sm"
           disabled={refreshing || loading}
-          onClick={() => loadOverview(appliedActionFilter, false)}
+          onClick={() => {
+            loadOverview(appliedActionFilter, false);
+            loadMfaStatus();
+          }}
         >
           <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
           Refresh
@@ -217,6 +378,250 @@ export default function OneShipSecurityAuditPage() {
           </CardContent>
         </Card>
       )}
+
+      {/* Account Security (MFA & Sessions) Card */}
+      <Card>
+        <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3 pb-3">
+          <div className="space-y-1">
+            <div className="flex flex-wrap items-center gap-2">
+              <KeyRound className="h-4 w-4 text-primary" />
+              <CardTitle className="text-base">Account Security (MFA &amp; Sessions)</CardTitle>
+              {mfaLoading ? (
+                <Badge variant="secondary" className="gap-1">
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                  Checking MFA...
+                </Badge>
+              ) : mfaEnabled ? (
+                <Badge variant="success" className="gap-1">
+                  <ShieldCheck className="h-3 w-3" />
+                  MFA Enabled
+                </Badge>
+              ) : (
+                <Badge variant="warning" className="gap-1">
+                  <AlertTriangle className="h-3 w-3" />
+                  MFA Not Enrolled
+                </Badge>
+              )}
+            </div>
+            <CardDescription>
+              Protect your account with time-based one-time passwords (TOTP) and manage active sign-in sessions.
+            </CardDescription>
+          </div>
+
+          <Button
+            type="button"
+            variant="destructive"
+            size="sm"
+            className="gap-1.5"
+            disabled={revokingSessions}
+            onClick={handleRevokeSessions}
+          >
+            {revokingSessions ? (
+              <>
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                Revoking...
+              </>
+            ) : (
+              <>
+                <LogOut className="h-3.5 w-3.5" />
+                Revoke All My Sessions
+              </>
+            )}
+          </Button>
+        </CardHeader>
+
+        <CardContent className="space-y-4">
+          {!mfaEnabled && !mfaEnrollment && (
+            <div className="flex flex-wrap items-center justify-between gap-3 rounded-md border border-border bg-muted/20 px-3.5 py-3">
+              <div className="flex items-start gap-2.5">
+                <Smartphone className="mt-0.5 h-4 w-4 shrink-0 text-primary" />
+                <div className="text-xs">
+                  <p className="font-medium text-foreground">Two-Factor Authentication (TOTP)</p>
+                  <p className="text-muted-foreground">
+                    Enroll an authenticator app (Google Authenticator, Authy, 1Password) to require a 6-digit code.
+                  </p>
+                </div>
+              </div>
+              <Button
+                type="button"
+                size="sm"
+                className="gap-1.5"
+                disabled={mfaEnrolling || mfaLoading}
+                onClick={handleEnrollMfa}
+              >
+                {mfaEnrolling ? (
+                  <>
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    Generating...
+                  </>
+                ) : (
+                  <>
+                    <KeyRound className="h-3.5 w-3.5" />
+                    Enroll TOTP MFA
+                  </>
+                )}
+              </Button>
+            </div>
+          )}
+
+          {!mfaEnabled && mfaEnrollment && (
+            <div className="space-y-3 rounded-md border border-border bg-muted/20 p-3.5">
+              <div className="flex items-center justify-between gap-2">
+                <p className="text-xs font-semibold text-foreground">
+                  Complete TOTP Authenticator Setup
+                </p>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="h-7 px-2 text-xs text-muted-foreground"
+                  onClick={() => {
+                    setMfaEnrollment(null);
+                    setVerifyCode('');
+                  }}
+                >
+                  Cancel
+                </Button>
+              </div>
+
+              <div className="grid gap-3 md:grid-cols-2">
+                {setupKey && (
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+                      Base32 Setup Key
+                    </label>
+                    <div className="flex items-center gap-1.5 rounded-md border border-border bg-card px-2.5 py-1.5">
+                      <code className="flex-1 break-all font-mono text-xs text-foreground">
+                        {setupKey}
+                      </code>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-6 w-6 shrink-0 p-0 text-muted-foreground hover:text-foreground"
+                        onClick={() => handleCopyText(setupKey, 'Setup key')}
+                        aria-label="Copy Base32 setup key"
+                      >
+                        <Copy className="h-3.5 w-3.5" />
+                      </Button>
+                    </div>
+                  </div>
+                )}
+
+                {otpauthUri && (
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium uppercase tracking-wide text-muted-foreground">
+                      Authenticator URI (otpauth://)
+                    </label>
+                    <div className="flex items-center gap-1.5 rounded-md border border-border bg-card px-2.5 py-1.5">
+                      <code className="flex-1 break-all font-mono text-[11px] text-muted-foreground">
+                        {otpauthUri}
+                      </code>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-6 w-6 shrink-0 p-0 text-muted-foreground hover:text-foreground"
+                        onClick={() => handleCopyText(otpauthUri, 'otpauth URI')}
+                        aria-label="Copy otpauth URI"
+                      >
+                        <Copy className="h-3.5 w-3.5" />
+                      </Button>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <form onSubmit={handleVerifyMfa} className="flex flex-wrap items-end gap-2 pt-1">
+                <div className="w-44 space-y-1">
+                  <label
+                    htmlFor="oneship-mfa-verify-code"
+                    className="text-xs font-medium text-muted-foreground"
+                  >
+                    6-Digit Authenticator Code
+                  </label>
+                  <Input
+                    id="oneship-mfa-verify-code"
+                    type="text"
+                    inputMode="numeric"
+                    autoComplete="one-time-code"
+                    maxLength={6}
+                    value={verifyCode}
+                    onChange={(e) => setVerifyCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                    placeholder="000000"
+                    className="h-8 font-mono tracking-widest"
+                  />
+                </div>
+                <Button
+                  type="submit"
+                  size="sm"
+                  className="h-8 gap-1.5"
+                  disabled={mfaVerifying || verifyCode.trim().length !== 6}
+                >
+                  {mfaVerifying ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      Verifying...
+                    </>
+                  ) : (
+                    <>
+                      <ShieldCheck className="h-3.5 w-3.5" />
+                      Verify &amp; Enable MFA
+                    </>
+                  )}
+                </Button>
+              </form>
+            </div>
+          )}
+
+          {mfaEnabled && (
+            <form
+              onSubmit={handleDisableMfa}
+              className="flex flex-wrap items-end justify-between gap-3 rounded-md border border-border bg-muted/20 px-3.5 py-3"
+            >
+              <div className="text-xs">
+                <p className="font-medium text-foreground">TOTP MFA is active on your account</p>
+                <p className="text-muted-foreground">
+                  Enter a current 6-digit code from your authenticator app if you need to disable MFA.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <Input
+                  id="oneship-mfa-disable-code"
+                  type="text"
+                  inputMode="numeric"
+                  autoComplete="one-time-code"
+                  maxLength={6}
+                  value={disableCode}
+                  onChange={(e) => setDisableCode(e.target.value.replace(/\D/g, '').slice(0, 6))}
+                  placeholder="6-digit code"
+                  aria-label="6-digit code to disable MFA"
+                  className="h-8 w-36 font-mono tracking-widest"
+                />
+                <Button
+                  type="submit"
+                  variant="outline"
+                  size="sm"
+                  className="h-8 gap-1.5 border-destructive/40 text-destructive hover:bg-destructive/10 hover:text-destructive"
+                  disabled={mfaDisabling || disableCode.trim().length !== 6}
+                >
+                  {mfaDisabling ? (
+                    <>
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      Disabling...
+                    </>
+                  ) : (
+                    <>
+                      <ShieldOff className="h-3.5 w-3.5" />
+                      Disable MFA
+                    </>
+                  )}
+                </Button>
+              </div>
+            </form>
+          )}
+        </CardContent>
+      </Card>
 
       {/* 5 Compact KPI Cards */}
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">

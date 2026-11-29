@@ -6,8 +6,11 @@ import {
   ChevronDown,
   ChevronUp,
   Clock,
+  Globe,
+  Info,
   Loader2,
   ShieldCheck,
+  XCircle,
 } from 'lucide-react';
 import { toast } from 'sonner';
 
@@ -16,10 +19,15 @@ import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
 import { Card, CardContent } from '@/components/ui/card';
 import {
+  OneShipComplianceCheck,
   OneShipReadinessCheck,
   OneShipReadinessStatus,
+  OneShipShipmentCompliance,
   OneShipShipmentReadiness,
   OneShipShipmentSla,
+  complianceSeverityVariant,
+  complianceStatusVariant,
+  formatComplianceStatus,
   formatDocumentType,
   formatReadinessStatus,
   readinessStatusVariant,
@@ -44,6 +52,25 @@ function progressBarColorClass(status?: string | null): string {
   }
 }
 
+function formatCorridorLabel(compliance: OneShipShipmentCompliance | null): string | null {
+  if (!compliance) return null;
+  if (typeof compliance.corridor === 'string' && compliance.corridor.trim()) {
+    return compliance.corridor.replace(/\s*->\s*/g, ' → ').trim();
+  }
+  if (compliance.corridor && typeof compliance.corridor === 'object') {
+    if (compliance.corridor.label?.trim()) {
+      return compliance.corridor.label.replace(/\s*->\s*/g, ' → ').trim();
+    }
+    const orig = compliance.corridor.originCountry?.trim();
+    const dest = compliance.corridor.destinationCountry?.trim();
+    if (orig || dest) return `${orig || '—'} → ${dest || '—'}`;
+  }
+  const orig = compliance.originCountry?.trim();
+  const dest = compliance.destinationCountry?.trim();
+  if (orig || dest) return `${orig || '—'} → ${dest || '—'}`;
+  return null;
+}
+
 export function OneShipReadinessCard({
   shipmentId,
   refreshKey = 0,
@@ -51,18 +78,21 @@ export function OneShipReadinessCard({
 }: OneShipReadinessCardProps) {
   const [readiness, setReadiness] = useState<OneShipShipmentReadiness | null>(null);
   const [sla, setSla] = useState<OneShipShipmentSla | null>(null);
+  const [compliance, setCompliance] = useState<OneShipShipmentCompliance | null>(null);
   const [escalating, setEscalating] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [checklistOpen, setChecklistOpen] = useState(true);
+  const [complianceOpen, setComplianceOpen] = useState(false);
 
   const loadReadinessAndSla = useCallback(
     async (isInitial = false) => {
       if (isInitial) setLoading(true);
       try {
-        const [readinessRes, slaRes] = await Promise.all([
+        const [readinessRes, slaRes, complianceRes] = await Promise.all([
           fetch(`${API_URL}/api/v1/oneship/shipments/${shipmentId}/readiness`),
           fetch(`${API_URL}/api/v1/oneship/shipments/${shipmentId}/sla`).catch(() => null),
+          fetch(`${API_URL}/api/v1/oneship/shipments/${shipmentId}/compliance`).catch(() => null),
         ]);
 
         const readinessJson = await readinessRes.json();
@@ -76,6 +106,13 @@ export function OneShipReadinessCard({
           const slaJson = await slaRes.json().catch(() => null);
           if (slaJson && !slaJson.error) {
             setSla((slaJson.data ?? slaJson) as OneShipShipmentSla);
+          }
+        }
+
+        if (complianceRes && complianceRes.ok) {
+          const complianceJson = await complianceRes.json().catch(() => null);
+          if (complianceJson && !complianceJson.error) {
+            setCompliance((complianceJson.data ?? complianceJson) as OneShipShipmentCompliance);
           }
         }
       } catch (err: any) {
@@ -178,6 +215,21 @@ export function OneShipReadinessCard({
     typeof rawAvgResolution === 'number' && !Number.isNaN(rawAvgResolution)
       ? Math.max(0, Math.round(rawAvgResolution))
       : null;
+
+  const corridorLabel = formatCorridorLabel(compliance);
+  const rawComplianceScore = compliance?.complianceScore ?? compliance?.score ?? null;
+  const complianceScore =
+    typeof rawComplianceScore === 'number' && !Number.isNaN(rawComplianceScore)
+      ? Math.max(0, Math.min(100, Math.round(rawComplianceScore)))
+      : null;
+  const complianceStatus = compliance?.status ?? compliance?.overallStatus ?? 'WARNINGS';
+  const complianceChecks: OneShipComplianceCheck[] = Array.isArray(compliance?.checks)
+    ? compliance.checks
+    : [];
+  const compliancePassedCount = complianceChecks.filter((c) => c.passed).length;
+  const complianceDisclaimer =
+    compliance?.disclaimer ||
+    'Automated pre-shipment compliance check — not an official customs determination.';
 
   return (
     <Card>
@@ -307,6 +359,95 @@ export function OneShipReadinessCard({
                 )}
               </Button>
             )}
+          </div>
+        )}
+
+        {/* Collapsible Trade Compliance Strip */}
+        {compliance && (
+          <div className="space-y-2 rounded-md border border-border bg-muted/20 px-3 py-2 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="flex items-center gap-1 font-medium text-foreground">
+                  <Globe className="h-3.5 w-3.5 text-primary" />
+                  Trade Compliance
+                </span>
+                {corridorLabel && (
+                  <Badge variant="outline" className="font-mono text-[11px]">
+                    {corridorLabel}
+                  </Badge>
+                )}
+                <Badge variant={complianceStatusVariant(complianceStatus)}>
+                  {formatComplianceStatus(complianceStatus)}
+                </Badge>
+                {complianceScore !== null && (
+                  <span className="font-mono font-semibold text-foreground tabular-nums">
+                    {complianceScore}%
+                  </span>
+                )}
+              </div>
+
+              {complianceChecks.length > 0 && (
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="sm"
+                  className="h-7 gap-1 px-2 text-xs text-muted-foreground"
+                  onClick={() => setComplianceOpen((prev) => !prev)}
+                  aria-expanded={complianceOpen}
+                >
+                  <span>
+                    Checks ({compliancePassedCount}/{complianceChecks.length})
+                  </span>
+                  {complianceOpen ? (
+                    <ChevronUp className="h-3.5 w-3.5" />
+                  ) : (
+                    <ChevronDown className="h-3.5 w-3.5" />
+                  )}
+                </Button>
+              )}
+            </div>
+
+            {complianceOpen && complianceChecks.length > 0 && (
+              <div className="grid gap-1.5 border-t border-border pt-2 sm:grid-cols-2">
+                {complianceChecks.map((check, idx) => {
+                  const sev = (check.severity ?? check.level ?? 'RECOMMENDED').toUpperCase();
+                  const label =
+                    check.label || check.title || check.name || check.code || check.key || `Check ${idx + 1}`;
+                  const detail = check.detail || check.message || check.recommendation;
+                  return (
+                    <div
+                      key={check.id || check.key || check.code || check.ruleId || `${label}-${idx}`}
+                      className="flex items-start gap-2 rounded-md border border-border bg-card/60 px-2.5 py-1.5 text-xs"
+                    >
+                      {check.passed ? (
+                        <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-success" />
+                      ) : sev === 'REQUIRED' ? (
+                        <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-destructive" />
+                      ) : (
+                        <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-warning" />
+                      )}
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-medium text-foreground">{label}</span>
+                          <Badge
+                            variant={complianceSeverityVariant(sev)}
+                            className="px-1.5 py-0 text-[10px] leading-4"
+                          >
+                            {sev}
+                          </Badge>
+                        </div>
+                        {detail && <div className="text-muted-foreground">{detail}</div>}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+
+            <p className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+              <Info className="h-3 w-3 shrink-0" />
+              <span>{complianceDisclaimer}</span>
+            </p>
           </div>
         )}
 

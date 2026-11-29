@@ -397,6 +397,63 @@ export interface OneShipShipmentSla {
   escalatedCount?: number;
 }
 
+export type OneShipComplianceStatus = 'COMPLIANT' | 'WARNINGS' | 'NON_COMPLIANT' | string;
+export type OneShipComplianceSeverity = 'REQUIRED' | 'RECOMMENDED' | 'WARNING' | string;
+
+export interface OneShipComplianceCheck {
+  id?: string;
+  key?: string;
+  code?: string;
+  ruleId?: string;
+  label?: string;
+  title?: string;
+  name?: string;
+  severity?: OneShipComplianceSeverity;
+  level?: OneShipComplianceSeverity;
+  passed: boolean;
+  detail?: string | null;
+  message?: string | null;
+  recommendation?: string | null;
+}
+
+export interface OneShipShipmentCompliance {
+  shipmentId?: string;
+  corridor?:
+    | string
+    | {
+        originCountry?: string | null;
+        destinationCountry?: string | null;
+        label?: string | null;
+      }
+    | null;
+  originCountry?: string | null;
+  destinationCountry?: string | null;
+  complianceScore?: number | null;
+  score?: number | null;
+  status?: OneShipComplianceStatus;
+  overallStatus?: OneShipComplianceStatus;
+  checks?: OneShipComplianceCheck[];
+  disclaimer?: string | null;
+  evaluatedAt?: string | null;
+}
+
+export interface OneShipMfaStatus {
+  enabled?: boolean;
+  mfaEnabled?: boolean;
+  enrolled?: boolean;
+  enrolledAt?: string | null;
+  verifiedAt?: string | null;
+}
+
+export interface OneShipMfaEnrollment {
+  secret?: string;
+  base32Secret?: string;
+  setupKey?: string;
+  otpauthUri?: string;
+  otpauthUrl?: string;
+  uri?: string;
+}
+
 export interface OneShipAssistantCitation {
   id?: string;
   documentId?: string;
@@ -454,6 +511,45 @@ export function formatReadinessStatus(status?: string | null): string {
       return 'Blocked';
     default:
       return status ? status.replace(/_/g, ' ') : 'Unknown';
+  }
+}
+
+export function complianceStatusVariant(status?: string | null): BadgeTone {
+  switch (status?.toUpperCase()) {
+    case 'COMPLIANT':
+      return 'success';
+    case 'WARNINGS':
+      return 'warning';
+    case 'NON_COMPLIANT':
+      return 'destructive';
+    default:
+      return 'muted';
+  }
+}
+
+export function formatComplianceStatus(status?: string | null): string {
+  switch (status?.toUpperCase()) {
+    case 'COMPLIANT':
+      return 'COMPLIANT';
+    case 'WARNINGS':
+      return 'WARNINGS';
+    case 'NON_COMPLIANT':
+      return 'NON_COMPLIANT';
+    default:
+      return status ? status.replace(/_/g, ' ').toUpperCase() : 'UNKNOWN';
+  }
+}
+
+export function complianceSeverityVariant(severity?: string | null): BadgeTone {
+  switch (severity?.toUpperCase()) {
+    case 'REQUIRED':
+      return 'destructive';
+    case 'WARNING':
+      return 'warning';
+    case 'RECOMMENDED':
+      return 'info';
+    default:
+      return 'secondary';
   }
 }
 
