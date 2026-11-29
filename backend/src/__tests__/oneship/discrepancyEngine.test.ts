@@ -1,6 +1,7 @@
 import type { PrismaClient } from '@prisma/client';
 import {
   compareShipmentDocuments,
+  normalizePartyName,
   type ComparisonDocument,
   type ExtractedFieldsMap,
 } from '../../services/docIntelligence/DiscrepancyEngine';
@@ -322,6 +323,222 @@ describe('OneShip DiscrepancyEngine', () => {
       fieldName: 'grossWeight',
       discrepancyType: 'MISSING',
       severity: 'MEDIUM',
+    });
+  });
+
+  describe('STEP 5a Matcher Refinement (Consignee & Structured Destination)', () => {
+    it('normalizePartyName lowercases, strips punctuation, removes legal suffixes, and collapses whitespace', () => {
+      expect(normalizePartyName('Hamburg Maritime Imports GmbH')).toBe('hamburg maritime imports');
+      expect(normalizePartyName('Hamburg Maritime Imports GmbH, HafenCity, Hamburg, Germany')).toBe(
+        'hamburg maritime imports hafencity hamburg germany',
+      );
+      expect(normalizePartyName('Mumbai Textiles Export Pvt. Ltd.')).toBe('mumbai textiles export');
+      expect(normalizePartyName('Pacific Retail Imports, Inc. / LLC')).toBe('pacific retail imports');
+    });
+
+    it('matches Invoice consignee with full address against Shipment customer name (one-way word-bounded containment)', () => {
+      const invoice = makeInvoiceDoc({
+        consignee: field('Hamburg Maritime Imports GmbH, HafenCity, Hamburg, Germany'),
+      });
+
+      const results = compareShipmentDocuments({
+        documents: [invoice],
+        shipment: {
+          consignee: 'Hamburg Maritime Imports GmbH',
+        },
+      });
+
+      expect(results).toEqual([]);
+    });
+
+    it('flags HIGH consignee mismatch for Berlin Imports GmbH vs Hamburg Maritime Imports GmbH', () => {
+      const invoice = makeInvoiceDoc({
+        consignee: field('Berlin Imports GmbH'),
+      });
+
+      const results = compareShipmentDocuments({
+        documents: [invoice],
+        shipment: {
+          consignee: 'Hamburg Maritime Imports GmbH',
+        },
+      });
+
+      expect(results).toHaveLength(1);
+      expect(results[0]).toMatchObject({
+        fieldName: 'consignee',
+        discrepancyType: 'MISMATCH',
+        severity: 'HIGH',
+        valueA: 'Berlin Imports GmbH',
+        valueShipment: 'Hamburg Maritime Imports GmbH',
+      });
+    });
+
+    it('enforces one-direction consignee check: short doc consignee "Hamburg" vs "Hamburg Maritime Imports GmbH" STILL flags HIGH mismatch', () => {
+      const invoice = makeInvoiceDoc({
+        consignee: field('Hamburg'),
+      });
+
+      const results = compareShipmentDocuments({
+        documents: [invoice],
+        shipment: {
+          consignee: 'Hamburg Maritime Imports GmbH',
+        },
+      });
+
+      expect(results).toHaveLength(1);
+      expect(results[0]).toMatchObject({
+        fieldName: 'consignee',
+        discrepancyType: 'MISMATCH',
+        severity: 'HIGH',
+        valueA: 'Hamburg',
+        valueShipment: 'Hamburg Maritime Imports GmbH',
+      });
+    });
+
+    it('matches destination "Hamburg (DEHAM), Germany" against Shipment destinationCity="Hamburg", destinationCountry="DE" (ignoring Location.name)', () => {
+      const invoice = makeInvoiceDoc({
+        consignee: field('Hamburg Maritime Imports GmbH, HafenCity, Hamburg, Germany'),
+        destination: field('Hamburg (DEHAM), Germany'),
+      });
+      const bol = makeBolDoc({
+        consignee: field('Hamburg Maritime Imports GmbH, HafenCity, Hamburg, Germany'),
+        destination: field('Hamburg (DEHAM), Germany'),
+      });
+
+      const results = compareShipmentDocuments({
+        documents: [invoice, bol],
+        shipment: {
+          consignee: 'Hamburg Maritime Imports GmbH',
+          destination: 'Eurogate Container Terminal Hamburg', // Location.name — must NOT cause false mismatch
+          destinationCity: 'Hamburg',
+          destinationCountry: 'DE',
+        },
+      });
+
+      expect(results).toEqual([]);
+    });
+
+    it('matches destination via destinationUnLocode when present', () => {
+      const invoice = makeInvoiceDoc({
+        destination: field('DEHAM Port Terminal'),
+      });
+
+      const results = compareShipmentDocuments({
+        documents: [invoice],
+        shipment: {
+          destinationCity: 'Hamburg',
+          destinationCountry: 'DE',
+          destinationUnLocode: 'DEHAM',
+        },
+      });
+
+      expect(results).toEqual([]);
+    });
+
+    it('flags MEDIUM destination mismatch for "Rotterdam, Netherlands" vs destinationCity="Hamburg", destinationCountry="DE"', () => {
+      const invoice = makeInvoiceDoc({
+        destination: field('Rotterdam, Netherlands'),
+      });
+
+      const results = compareShipmentDocuments({
+        documents: [invoice],
+        shipment: {
+          destinationCity: 'Hamburg',
+          destinationCountry: 'DE',
+        },
+      });
+
+      expect(results).toHaveLength(1);
+      expect(results[0]).toMatchObject({
+        fieldName: 'destination',
+        discrepancyType: 'MISMATCH',
+        severity: 'MEDIUM',
+        valueA: 'Rotterdam, Netherlands',
+        valueShipment: 'Hamburg, DE',
+      });
+    });
+
+    it('flags missing consignee (HIGH) and missing destination (MEDIUM) when values are absent', () => {
+      const invoice = makeInvoiceDoc({
+        consignee: field(null),
+        destination: field(null),
+      });
+
+      const results = compareShipmentDocuments({
+        documents: [invoice],
+        shipment: {
+          consignee: 'Hamburg Maritime Imports GmbH',
+          destinationCity: 'Hamburg',
+          destinationCountry: 'DE',
+        },
+      });
+
+      expect(results).toHaveLength(2);
+      const byField = Object.fromEntries(results.map((r) => [r.fieldName, r]));
+      expect(byField.consignee).toMatchObject({
+        fieldName: 'consignee',
+        discrepancyType: 'MISSING',
+        severity: 'HIGH',
+      });
+      expect(byField.destination).toMatchObject({
+        fieldName: 'destination',
+        discrepancyType: 'MISSING',
+        severity: 'MEDIUM',
+        valueShipment: 'Hamburg, DE',
+      });
+    });
+
+    it('full mismatch pair (INV-2026-001 100u/1250kg + PKL-2026-001 120u/1254kg + SHP-MUM-HAM-001 Hamburg/DE) produces EXACTLY ONE discrepancy (quantity 100 vs 120, HIGH)', () => {
+      const invoice = makeInvoiceDoc(
+        {
+          documentNumber: field('INV-2026-001'),
+          shipmentReference: field('SHP-MUM-HAM-001'),
+          exporter: field('Mumbai Textiles Export Pvt Ltd'),
+          consignee: field('Hamburg Maritime Imports GmbH, HafenCity, Hamburg, Germany'),
+          destination: field('Hamburg (DEHAM), Germany'),
+          quantity: field(100, 'Total Quantity: 100 units'),
+          grossWeight: field(1250, 'Gross Weight: 1250 kg'),
+          netWeight: field(1180, 'Net Weight: 1180 kg'),
+          cargoDescription: field('Cotton Textiles Grade A'),
+          currency: field('USD'),
+          declaredValue: field(45000),
+        },
+        'doc-inv-2026-001',
+      );
+      const packingList = makePackingListDoc(
+        {
+          documentNumber: field('PKL-2026-001'),
+          shipmentReference: field('SHP-MUM-HAM-001'),
+          exporter: field('Mumbai Textiles Export Pvt Ltd'),
+          consignee: field('Hamburg Maritime Imports GmbH, HafenCity, Hamburg, Germany'),
+          quantity: field(120, 'Total Quantity: 120 units'),
+          grossWeight: field(1254, 'Gross Weight: 1254 kg'), // 0.319% <= 0.5% tolerance
+          netWeight: field(1180, 'Net Weight: 1180 kg'),
+          cargoDescription: field('Cotton Textiles Grade A'),
+        },
+        'doc-pkl-2026-001',
+      );
+
+      const results = compareShipmentDocuments({
+        documents: [invoice, packingList],
+        shipment: {
+          reference: 'SHP-MUM-HAM-001',
+          consignee: 'Hamburg Maritime Imports GmbH',
+          destination: 'Hamburg Port Warehouse',
+          destinationCity: 'Hamburg',
+          destinationCountry: 'DE',
+        },
+      });
+
+      expect(results).toHaveLength(1);
+      expect(results[0]).toMatchObject({
+        fieldName: 'quantity',
+        discrepancyType: 'MISMATCH',
+        severity: 'HIGH',
+        valueA: '100',
+        valueB: '120',
+        documentIds: ['doc-inv-2026-001', 'doc-pkl-2026-001'],
+      });
     });
   });
 });

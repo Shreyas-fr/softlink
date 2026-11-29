@@ -65,18 +65,32 @@ function asOptionalString(val: unknown): string | null {
   return null;
 }
 
+/**
+ * Builds the `ShipmentContext` passed into `DiscrepancyEngine`.
+ *
+ * `model Location` in `prisma/schema/core.prisma` defines `city`, `state`, `country`,
+ * `name`, and `customFieldValues` (no dedicated UN/LOCODE or code column exists on `Location`).
+ * We populate `destinationCity` from `shipment.destination.city`, `destinationCountry` from
+ * `shipment.destination.country`, and optional `destinationUnLocode` from custom fields
+ * (`shipment.customFieldValues.destinationUnLocode` or `destination.customFieldValues.unLocode`).
+ * `DiscrepancyEngine` prefers these structured fields over `Location.name` whenever present.
+ */
 function buildShipmentContext(shipment: {
   reference: string;
   pickupDate?: Date | null;
   deliveryDate?: Date | null;
   customFieldValues?: unknown;
   customer?: { name: string } | null;
-  origin?: { name: string; city?: string; country?: string } | null;
-  destination?: { name: string; city?: string; country?: string } | null;
+  origin?: { name: string; city?: string | null; state?: string | null; country?: string | null; customFieldValues?: unknown } | null;
+  destination?: { name: string; city?: string | null; state?: string | null; country?: string | null; customFieldValues?: unknown } | null;
 }): ShipmentContext {
   const cf =
     shipment.customFieldValues && typeof shipment.customFieldValues === 'object'
       ? (shipment.customFieldValues as Record<string, unknown>)
+      : {};
+  const destCf =
+    shipment.destination?.customFieldValues && typeof shipment.destination.customFieldValues === 'object'
+      ? (shipment.destination.customFieldValues as Record<string, unknown>)
       : {};
 
   return {
@@ -84,6 +98,9 @@ function buildShipmentContext(shipment: {
     exporter: asOptionalString(cf.exporter),
     consignee: asOptionalString(cf.consignee) ?? shipment.customer?.name ?? null,
     destination: asOptionalString(cf.destination) ?? shipment.destination?.name ?? null,
+    destinationCity: asOptionalString(cf.destinationCity) ?? asOptionalString(shipment.destination?.city),
+    destinationCountry: asOptionalString(cf.destinationCountry) ?? asOptionalString(shipment.destination?.country),
+    destinationUnLocode: asOptionalString(cf.destinationUnLocode) ?? asOptionalString(destCf.unLocode),
     quantity: asOptionalNumber(cf.quantity),
     currency: asOptionalString(cf.currency),
     declaredValue: asOptionalNumber(cf.declaredValue),

@@ -25,6 +25,15 @@ export interface ShipmentContext {
   exporter?: string | null;
   consignee?: string | null;
   destination?: string | null;
+  /**
+   * Structured destination fields sourced from `model Location` in `prisma/schema/core.prisma`
+   * (`Location.city`, `Location.country`; `Location` has `city`, `state`, `country` and no
+   * dedicated UN/LOCODE or code column, though `destinationUnLocode` is supported when
+   * supplied via custom fields or caller context).
+   */
+  destinationCity?: string | null;
+  destinationCountry?: string | null;
+  destinationUnLocode?: string | null;
   quantity?: number | null;
   currency?: string | null;
   declaredValue?: number | null;
@@ -55,7 +64,66 @@ export interface DiscrepancyCandidate {
 
 const DEFAULT_WEIGHT_TOLERANCE_PCT = 0.5;
 const CARGO_FUZZY_THRESHOLD = 0.75;
+const CONSIGNEE_JACCARD_THRESHOLD = 0.9;
 const LBS_TO_KG = 0.45359237;
+
+const LEGAL_SUFFIXES = new Set([
+  'gmbh',
+  'pvt',
+  'ltd',
+  'limited',
+  'inc',
+  'incorporated',
+  'llc',
+  'corp',
+  'corporation',
+  'co',
+  'bv',
+  'ag',
+  'sa',
+  'plc',
+  'pty',
+  'llp',
+]);
+
+const ISO2_TO_COUNTRY_NAME: Record<string, string> = {
+  de: 'germany',
+  in: 'india',
+  nl: 'netherlands',
+  us: 'united states',
+  gb: 'united kingdom',
+  uk: 'united kingdom',
+  cn: 'china',
+  sg: 'singapore',
+  ae: 'united arab emirates',
+  fr: 'france',
+  jp: 'japan',
+  kr: 'south korea',
+  be: 'belgium',
+  es: 'spain',
+  it: 'italy',
+  au: 'australia',
+  ca: 'canada',
+  mx: 'mexico',
+  br: 'brazil',
+  hk: 'hong kong',
+  tw: 'taiwan',
+  my: 'malaysia',
+  th: 'thailand',
+  vn: 'vietnam',
+  id: 'indonesia',
+  pl: 'poland',
+  se: 'sweden',
+  ch: 'switzerland',
+  tr: 'turkey',
+  za: 'south africa',
+};
+
+const COUNTRY_ALIASES: Record<string, readonly string[]> = {
+  usa: ['us', 'united states'],
+  uae: ['ae', 'united arab emirates'],
+  holland: ['nl', 'netherlands'],
+};
 
 const FIELD_ALIASES: Record<string, readonly string[]> = {
   documentNumber: ['documentNumber', 'invoiceNumber', 'packingListNumber', 'bolNumber'],
@@ -171,8 +239,8 @@ function stripNonAlnum(value: string): string {
 }
 
 function computeTokenOverlap(a: string, b: string): number {
-  const tokensA = new Set(normalizeText(a).match(/[a-z0-9]+/g) ?? []);
-  const tokensB = new Set(normalizeText(b).match(/[a-z0-9]+/g) ?? []);
+  const tokensA = new Set(normalizeText(a).match(/[\p{L}\p{N}]+/gu) ?? []);
+  const tokensB = new Set(normalizeText(b).match(/[\p{L}\p{N}]+/gu) ?? []);
   if (tokensA.size === 0 && tokensB.size === 0) return 1;
   if (tokensA.size === 0 || tokensB.size === 0) return 0;
 
@@ -182,6 +250,175 @@ function computeTokenOverlap(a: string, b: string): number {
   }
   const union = new Set([...tokensA, ...tokensB]).size;
   return union === 0 ? 1 : intersection / union;
+}
+
+/**
+ * Normalizes a legal/company party name for comparison:
+ * lowercase, strip punctuation, remove legal suffixes, collapse whitespace.
+ */
+export function normalizePartyName(raw: string): string {
+  const tokens = raw
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .split(/\s+/)
+    .filter((token) => token.length > 0 && !LEGAL_SUFFIXES.has(token));
+  return tokens.join(' ');
+}
+
+function normalizeLocationText(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function containsWordSequence(haystackNorm: string, needleNorm: string): boolean {
+  if (!haystackNorm || !needleNorm) return false;
+  return ` ${haystackNorm} `.includes(` ${needleNorm} `);
+}
+
+/**
+ * Matches a document consignee string against the shipment customer/consignee.
+ * Passes ONLY IF:
+ *  - `shipmentNorm` is fully contained as a word-bounded sequence in `docNorm`
+ *    (ONE direction only: `shipmentNorm` inside `docNorm`, never `docNorm` inside `shipmentNorm`), OR
+ *  - Token-set Jaccard similarity between `shipmentNorm` and `docNorm` is >= 0.9.
+ */
+function matchesConsigneeAgainstShipment(docConsignee: string, shipmentConsignee: string): boolean {
+  const docNorm = normalizePartyName(docConsignee);
+  const shipmentNorm = normalizePartyName(shipmentConsignee);
+  if (!docNorm || !shipmentNorm) {
+    return false;
+  }
+
+  if (containsWordSequence(docNorm, shipmentNorm)) {
+    return true;
+  }
+
+  return computeTokenOverlap(docNorm, shipmentNorm) >= CONSIGNEE_JACCARD_THRESHOLD;
+}
+
+function getCountryVariants(rawCountry: string): string[] {
+  const norm = normalizeLocationText(rawCountry);
+  if (!norm) return [];
+
+  const variants = new Set<string>([norm]);
+
+  if (ISO2_TO_COUNTRY_NAME[norm]) {
+    const fullName = ISO2_TO_COUNTRY_NAME[norm];
+    variants.add(fullName);
+    for (const [code, name] of Object.entries(ISO2_TO_COUNTRY_NAME)) {
+      if (name === fullName) {
+        variants.add(code);
+      }
+    }
+  } else {
+    for (const [code, name] of Object.entries(ISO2_TO_COUNTRY_NAME)) {
+      if (name === norm) {
+        variants.add(code);
+      }
+    }
+  }
+
+  const aliasTargets = COUNTRY_ALIASES[norm];
+  if (aliasTargets) {
+    for (const target of aliasTargets) {
+      variants.add(target);
+    }
+  }
+
+  return Array.from(variants);
+}
+
+interface ShipmentDestinationTarget {
+  hasTarget: boolean;
+  useStructured: boolean;
+  cityNorm: string;
+  countryVariants: string[];
+  unLocodeNorm: string;
+  fallbackText: string | null;
+  expectedLabel: string | null;
+}
+
+/**
+ * Resolves the shipment destination matching target.
+ * `model Location` in `prisma/schema/core.prisma` exposes `city`, `state`, `country`, and `name`
+ * (no dedicated UN/LOCODE or code column). When structured `destinationCity`, `destinationCountry`,
+ * or `destinationUnLocode` are populated, we compare against those rather than `Location.name`.
+ */
+function resolveShipmentDestinationTarget(shipment: ShipmentContext): ShipmentDestinationTarget {
+  const cityRaw = stringifyValue(shipment.destinationCity);
+  const countryRaw = stringifyValue(shipment.destinationCountry);
+  const unLocodeRaw = stringifyValue(shipment.destinationUnLocode);
+  const fallbackText = stringifyValue(shipment.destination);
+
+  const useStructured = Boolean(cityRaw || countryRaw || unLocodeRaw);
+  if (useStructured) {
+    const labelParts = [cityRaw, countryRaw].filter((p): p is string => Boolean(p));
+    const baseLabel = labelParts.join(', ');
+    const expectedLabel = unLocodeRaw
+      ? baseLabel
+        ? `${baseLabel} (${unLocodeRaw})`
+        : unLocodeRaw
+      : baseLabel;
+
+    return {
+      hasTarget: true,
+      useStructured: true,
+      cityNorm: cityRaw ? normalizeLocationText(cityRaw) : '',
+      countryVariants: countryRaw ? getCountryVariants(countryRaw) : [],
+      unLocodeNorm: unLocodeRaw ? normalizeLocationText(unLocodeRaw) : '',
+      fallbackText: null,
+      expectedLabel,
+    };
+  }
+
+  return {
+    hasTarget: fallbackText !== null,
+    useStructured: false,
+    cityNorm: '',
+    countryVariants: [],
+    unLocodeNorm: '',
+    fallbackText,
+    expectedLabel: fallbackText,
+  };
+}
+
+function compareDestinationAgainstShipment(
+  docDestination: string,
+  target: ShipmentDestinationTarget,
+): { matched: boolean; severity: DiscrepancySeverity } {
+  if (!target.hasTarget) {
+    return { matched: true, severity: 'MEDIUM' };
+  }
+
+  if (target.useStructured) {
+    const docNorm = normalizeLocationText(docDestination);
+    if (!docNorm) {
+      return { matched: false, severity: 'MEDIUM' };
+    }
+
+    if (target.unLocodeNorm && containsWordSequence(docNorm, target.unLocodeNorm)) {
+      return { matched: true, severity: 'MEDIUM' };
+    }
+
+    const hasCity = target.cityNorm.length > 0;
+    const hasCountry = target.countryVariants.length > 0;
+    if (!hasCity && !hasCountry) {
+      return { matched: false, severity: 'MEDIUM' };
+    }
+
+    const cityMatched = hasCity ? containsWordSequence(docNorm, target.cityNorm) : true;
+    const countryMatched = hasCountry
+      ? target.countryVariants.some((variant) => containsWordSequence(docNorm, variant))
+      : true;
+
+    return { matched: cityMatched && countryMatched, severity: 'MEDIUM' };
+  }
+
+  const cmp = compareTextValues(docDestination, target.fallbackText!, 'MEDIUM');
+  return { matched: cmp.matched, severity: cmp.severity };
 }
 
 function normalizeDateString(value: unknown): string | null {
@@ -487,37 +724,90 @@ export function compareShipmentDocuments(
       }
     }
 
-    // exporter -> HIGH, consignee -> HIGH, destination -> MEDIUM
-    const invShipTextRules: Array<{
-      field: 'exporter' | 'consignee' | 'destination';
-      shipmentVal: string | null | undefined;
-      severity: DiscrepancySeverity;
-    }> = [
-      { field: 'exporter', shipmentVal: shipment.exporter, severity: 'HIGH' },
-      { field: 'consignee', shipmentVal: shipment.consignee, severity: 'HIGH' },
-      { field: 'destination', shipmentVal: shipment.destination, severity: 'MEDIUM' },
-    ];
-
-    for (const rule of invShipTextRules) {
-      if (isMissingValue(rule.shipmentVal)) continue;
-      const fA = getField(invoice.fields, rule.field);
+    // exporter -> HIGH
+    if (!isMissingValue(shipment.exporter)) {
+      const fA = getField(invoice.fields, 'exporter');
       const valA = stringifyValue(fA?.value);
-      const valS = stringifyValue(rule.shipmentVal)!;
+      const valS = stringifyValue(shipment.exporter)!;
       if (valA !== null) {
-        const cmp = compareTextValues(valA, valS, rule.severity);
+        const cmp = compareTextValues(valA, valS, 'HIGH');
         if (!cmp.matched) {
           pushCandidate(
             makeCandidate({
               documentIds: docIds,
-              fieldName: rule.field,
+              fieldName: 'exporter',
               discrepancyType: 'MISMATCH',
               valueA: valA,
               valueB: null,
               valueShipment: valS,
               severity: cmp.severity,
               explanation:
-                `Commercial Invoice ${rule.field} ("${valA}"${formatSnippetSuffix(fA)}) does not match Shipment record ("${valS}").`,
-              recommendedAction: `Verify ${rule.field} on the Commercial Invoice against the Shipment record.`,
+                `Commercial Invoice exporter ("${valA}"${formatSnippetSuffix(fA)}) does not match Shipment record ("${valS}").`,
+              recommendedAction: 'Verify exporter on the Commercial Invoice against the Shipment record.',
+            }),
+          );
+        }
+      }
+    }
+
+    // consignee -> HIGH (normalized legal party name: one-way containment or Jaccard >= 0.9)
+    if (!isMissingValue(shipment.consignee)) {
+      const fA = getField(invoice.fields, 'consignee');
+      const valA = stringifyValue(fA?.value);
+      const valS = stringifyValue(shipment.consignee)!;
+      if (valA !== null && !matchesConsigneeAgainstShipment(valA, valS)) {
+        pushCandidate(
+          makeCandidate({
+            documentIds: docIds,
+            fieldName: 'consignee',
+            discrepancyType: 'MISMATCH',
+            valueA: valA,
+            valueB: null,
+            valueShipment: valS,
+            severity: 'HIGH',
+            explanation:
+              `Commercial Invoice consignee ("${valA}"${formatSnippetSuffix(fA)}) does not match Shipment record ("${valS}").`,
+            recommendedAction: 'Verify consignee on the Commercial Invoice against the Shipment record.',
+          }),
+        );
+      }
+    }
+
+    // destination -> MEDIUM (structured city + country/ISO-2 or UN/LOCODE; fallback to destination string)
+    const destTarget = resolveShipmentDestinationTarget(shipment);
+    if (destTarget.hasTarget) {
+      const fA = getField(invoice.fields, 'destination');
+      const valA = stringifyValue(fA?.value);
+      if (valA === null) {
+        pushCandidate(
+          makeCandidate({
+            documentIds: docIds,
+            fieldName: 'destination',
+            discrepancyType: 'MISSING',
+            valueA: null,
+            valueB: null,
+            valueShipment: destTarget.expectedLabel,
+            severity: 'MEDIUM',
+            explanation:
+              `Commercial Invoice destination is missing or empty, expected Shipment destination ("${destTarget.expectedLabel}").`,
+            recommendedAction: 'Verify destination on the Commercial Invoice against the Shipment record.',
+          }),
+        );
+      } else {
+        const cmp = compareDestinationAgainstShipment(valA, destTarget);
+        if (!cmp.matched) {
+          pushCandidate(
+            makeCandidate({
+              documentIds: docIds,
+              fieldName: 'destination',
+              discrepancyType: 'MISMATCH',
+              valueA: valA,
+              valueB: null,
+              valueShipment: destTarget.expectedLabel,
+              severity: cmp.severity,
+              explanation:
+                `Commercial Invoice destination ("${valA}"${formatSnippetSuffix(fA)}) does not match Shipment record ("${destTarget.expectedLabel}").`,
+              recommendedAction: 'Verify destination on the Commercial Invoice against the Shipment record.',
             }),
           );
         }
@@ -588,36 +878,105 @@ export function compareShipmentDocuments(
   if (bol && shipment) {
     const docIds = [bol.documentVersionId];
 
-    const bolShipTextRules: Array<{
-      field: 'shipmentReference' | 'consignee' | 'destination';
-      shipmentVal: string | null | undefined;
-      severity: DiscrepancySeverity;
-    }> = [
-      { field: 'shipmentReference', shipmentVal: shipment.reference, severity: 'HIGH' },
-      { field: 'consignee', shipmentVal: shipment.consignee, severity: 'HIGH' },
-      { field: 'destination', shipmentVal: shipment.destination, severity: 'MEDIUM' },
-    ];
-
-    for (const rule of bolShipTextRules) {
-      if (isMissingValue(rule.shipmentVal)) continue;
-      const fA = getField(bol.fields, rule.field);
+    // shipmentReference -> HIGH
+    if (!isMissingValue(shipment.reference)) {
+      const fA = getField(bol.fields, 'shipmentReference');
       const valA = stringifyValue(fA?.value);
-      const valS = stringifyValue(rule.shipmentVal)!;
+      const valS = stringifyValue(shipment.reference)!;
       if (valA !== null) {
-        const cmp = compareTextValues(valA, valS, rule.severity);
+        const cmp = compareTextValues(valA, valS, 'HIGH');
         if (!cmp.matched) {
           pushCandidate(
             makeCandidate({
               documentIds: docIds,
-              fieldName: rule.field,
+              fieldName: 'shipmentReference',
               discrepancyType: 'MISMATCH',
               valueA: valA,
               valueB: null,
               valueShipment: valS,
               severity: cmp.severity,
               explanation:
-                `Bill of Lading ${rule.field} ("${valA}"${formatSnippetSuffix(fA)}) does not match Shipment record ("${valS}").`,
-              recommendedAction: `Reconcile ${rule.field} between the Bill of Lading and Shipment record with the carrier.`,
+                `Bill of Lading shipmentReference ("${valA}"${formatSnippetSuffix(fA)}) does not match Shipment record ("${valS}").`,
+              recommendedAction: 'Reconcile shipmentReference between the Bill of Lading and Shipment record with the carrier.',
+            }),
+          );
+        }
+      }
+    }
+
+    // consignee -> HIGH (normalized legal party name: one-way containment or Jaccard >= 0.9)
+    if (!isMissingValue(shipment.consignee)) {
+      const fA = getField(bol.fields, 'consignee');
+      const valA = stringifyValue(fA?.value);
+      const valS = stringifyValue(shipment.consignee)!;
+      if (valA === null) {
+        pushCandidate(
+          makeCandidate({
+            documentIds: docIds,
+            fieldName: 'consignee',
+            discrepancyType: 'MISSING',
+            valueA: null,
+            valueB: null,
+            valueShipment: valS,
+            severity: 'HIGH',
+            explanation:
+              `Bill of Lading consignee is missing or empty, expected Shipment consignee ("${valS}").`,
+            recommendedAction: 'Reconcile consignee between the Bill of Lading and Shipment record with the carrier.',
+          }),
+        );
+      } else if (!matchesConsigneeAgainstShipment(valA, valS)) {
+        pushCandidate(
+          makeCandidate({
+            documentIds: docIds,
+            fieldName: 'consignee',
+            discrepancyType: 'MISMATCH',
+            valueA: valA,
+            valueB: null,
+            valueShipment: valS,
+            severity: 'HIGH',
+            explanation:
+              `Bill of Lading consignee ("${valA}"${formatSnippetSuffix(fA)}) does not match Shipment record ("${valS}").`,
+            recommendedAction: 'Reconcile consignee between the Bill of Lading and Shipment record with the carrier.',
+          }),
+        );
+      }
+    }
+
+    // destination -> MEDIUM (structured city + country/ISO-2 or UN/LOCODE; fallback to destination string)
+    const destTarget = resolveShipmentDestinationTarget(shipment);
+    if (destTarget.hasTarget) {
+      const fA = getField(bol.fields, 'destination');
+      const valA = stringifyValue(fA?.value);
+      if (valA === null) {
+        pushCandidate(
+          makeCandidate({
+            documentIds: docIds,
+            fieldName: 'destination',
+            discrepancyType: 'MISSING',
+            valueA: null,
+            valueB: null,
+            valueShipment: destTarget.expectedLabel,
+            severity: 'MEDIUM',
+            explanation:
+              `Bill of Lading destination is missing or empty, expected Shipment destination ("${destTarget.expectedLabel}").`,
+            recommendedAction: 'Reconcile destination between the Bill of Lading and Shipment record with the carrier.',
+          }),
+        );
+      } else {
+        const cmp = compareDestinationAgainstShipment(valA, destTarget);
+        if (!cmp.matched) {
+          pushCandidate(
+            makeCandidate({
+              documentIds: docIds,
+              fieldName: 'destination',
+              discrepancyType: 'MISMATCH',
+              valueA: valA,
+              valueB: null,
+              valueShipment: destTarget.expectedLabel,
+              severity: cmp.severity,
+              explanation:
+                `Bill of Lading destination ("${valA}"${formatSnippetSuffix(fA)}) does not match Shipment record ("${destTarget.expectedLabel}").`,
+              recommendedAction: 'Reconcile destination between the Bill of Lading and Shipment record with the carrier.',
             }),
           );
         }
