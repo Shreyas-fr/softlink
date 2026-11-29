@@ -98,6 +98,7 @@ import MapView from '../maps/Map';
 import type { MapMarker, MapPolyline } from '../maps/types';
 import { ShareShipmentDialog } from '../components/ShareShipmentDialog';
 import { ShipmentShareLinksTab } from '../components/ShipmentShareLinksTab';
+import { OneShipShipmentPanel } from '../components/oneship/OneShipShipmentPanel';
 import { useCurrentUser } from '../hooks/useCurrentUser';
 import { getDeviceImageUrl } from './deviceImages';
 import {
@@ -1889,10 +1890,17 @@ export default function VNextShipmentDetail() {
     if (showSpinner) setLoading(true);
     setNotFound(false);
     fetch(`${API_URL}/api/v1/shipments/${id}`)
-      .then(res => {
-        // A soft-deleted (or genuinely missing) shipment 404s — render the
-        // styled not-found screen rather than a generic error.
-        if (res.status === 404) { setNotFound(true); return null; }
+      .then(async res => {
+        // Accepted OneShip partner orgs receive 404 from the single-org /api/v1/shipments/:id
+        // endpoint; fall back to /api/v1/oneship/shipments/:id before showing Not Found.
+        if (res.status === 404 || res.status === 403) {
+          const fallbackRes = await fetch(`${API_URL}/api/v1/oneship/shipments/${id}`);
+          if (fallbackRes.ok) {
+            return fallbackRes.json();
+          }
+          setNotFound(true);
+          return null;
+        }
         if (!res.ok) throw new Error('Failed to load shipment');
         return res.json();
       })
@@ -2401,6 +2409,7 @@ export default function VNextShipmentDetail() {
     { value: 'activity', label: 'Activity', Icon: Activity },
     { value: 'orders', label: 'Orders', Icon: Box },
     { value: 'documents', label: 'Docs', Icon: FileText },
+    { value: 'oneship', label: 'OneShip Hub', Icon: Sparkles },
     { value: 'financials', label: 'Financials', Icon: CreditCard },
     { value: 'cargo', label: 'Cargo', Icon: Package },
     { value: 'telemetry', label: 'Telemetry', Icon: Thermometer },
@@ -3196,6 +3205,10 @@ export default function VNextShipmentDetail() {
                   )}
                 </CardContent>
               </Card>
+            </TabsContent>
+
+            <TabsContent value="oneship" className="mt-4">
+              <OneShipShipmentPanel shipmentId={id!} />
             </TabsContent>
 
             <TabsContent value="financials" className="mt-4">

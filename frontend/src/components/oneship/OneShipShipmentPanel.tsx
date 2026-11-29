@@ -1,0 +1,183 @@
+import React, { useCallback, useEffect, useState } from 'react';
+import {
+  Activity,
+  AlertTriangle,
+  FileText,
+  Handshake,
+  Loader2,
+  ShieldAlert,
+  Sparkles,
+} from 'lucide-react';
+
+import { API_URL } from '../../api';
+import { Badge } from '@/components/ui/badge';
+import { Card, CardContent } from '@/components/ui/card';
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { OneShipDocumentsTab } from './OneShipDocumentsTab';
+import { OneShipDiscrepanciesTab } from './OneShipDiscrepanciesTab';
+import { OneShipTasksTimelineTab } from './OneShipTasksTimelineTab';
+import { OneShipPartnersTab } from './OneShipPartnersTab';
+import { OneShipShipmentSummary, formatPartnerRole } from './types';
+
+interface OneShipShipmentPanelProps {
+  shipmentId: string;
+}
+
+const FULL_COLLAB_ROLES = new Set(['OWNER', 'EXPORTER', 'FREIGHT_FORWARDER', 'CUSTOMS_BROKER']);
+const UPLOAD_ROLES = new Set([...FULL_COLLAB_ROLES, 'TRANSPORTER']);
+
+export function OneShipShipmentPanel({ shipmentId }: OneShipShipmentPanelProps) {
+  const [subTab, setSubTab] = useState<'documents' | 'discrepancies' | 'tasks' | 'partners'>('documents');
+  const [summary, setSummary] = useState<OneShipShipmentSummary | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
+  const [refreshKey, setRefreshKey] = useState(0);
+
+  const loadSummary = useCallback(async () => {
+    try {
+      const res = await fetch(`${API_URL}/api/v1/oneship/shipments/${shipmentId}`);
+      const json = await res.json();
+      if (!res.ok || json.error) {
+        throw new Error(json.error || 'Failed to load OneShip shipment context');
+      }
+      setSummary(json.data);
+      setError(null);
+    } catch (err: any) {
+      setError(err?.message || 'Failed to load OneShip shipment context');
+    } finally {
+      setLoading(false);
+    }
+  }, [shipmentId]);
+
+  useEffect(() => {
+    setLoading(true);
+    loadSummary();
+  }, [loadSummary]);
+
+  const triggerRefresh = useCallback(() => {
+    setRefreshKey((k) => k + 1);
+    loadSummary();
+  }, [loadSummary]);
+
+  if (loading) {
+    return (
+      <Card>
+        <CardContent className="flex items-center justify-center gap-2 py-10 text-muted-foreground">
+          <Loader2 className="h-5 w-5 animate-spin" />
+          <span>Loading OneShip collaboration hub...</span>
+        </CardContent>
+      </Card>
+    );
+  }
+
+  if (error) {
+    return (
+      <Card>
+        <CardContent className="flex items-center gap-2 py-6 text-sm text-destructive">
+          <AlertTriangle className="h-4 w-4" />
+          <span>{error}</span>
+        </CardContent>
+      </Card>
+    );
+  }
+
+  const accessRole = summary?.accessRole || 'OWNER';
+  const isOwner = Boolean(summary?.isOwner);
+  const canUpload = UPLOAD_ROLES.has(accessRole);
+  const canFullCollab = FULL_COLLAB_ROLES.has(accessRole);
+  const docCount = summary?._count?.documentVersions ?? 0;
+  const openDiscrepancyCount = summary?._count?.documentDiscrepancies ?? 0;
+  const partnerCount = summary?.partners?.length ?? 0;
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-border bg-muted/30 px-4 py-2.5">
+        <div className="flex items-center gap-2">
+          <Sparkles className="h-4 w-4 text-primary" />
+          <span className="text-sm font-semibold">OneShip Document Intelligence &amp; Collaboration</span>
+          <Badge variant={isOwner ? 'default' : 'info'}>
+            Role: {formatPartnerRole(accessRole)}
+          </Badge>
+        </div>
+        {summary?.ownerOrgName && (
+          <span className="text-xs text-muted-foreground">
+            Owner: <span className="font-medium text-foreground">{summary.ownerOrgName}</span>
+          </span>
+        )}
+      </div>
+
+      <Tabs
+        value={subTab}
+        onValueChange={(v) => setSubTab(v as 'documents' | 'discrepancies' | 'tasks' | 'partners')}
+      >
+        <TabsList className="flex w-full justify-start overflow-x-auto">
+          <TabsTrigger value="documents" className="gap-1.5">
+            <FileText className="h-3.5 w-3.5" />
+            Documents &amp; AI
+            {docCount > 0 && (
+              <Badge variant="secondary" className="ml-1 px-1.5 py-0 text-[10px]">
+                {docCount}
+              </Badge>
+            )}
+          </TabsTrigger>
+          <TabsTrigger value="discrepancies" className="gap-1.5">
+            <ShieldAlert className="h-3.5 w-3.5" />
+            Discrepancies
+            {openDiscrepancyCount > 0 && (
+              <Badge variant="destructive" className="ml-1 px-1.5 py-0 text-[10px]">
+                {openDiscrepancyCount}
+              </Badge>
+            )}
+          </TabsTrigger>
+          <TabsTrigger value="tasks" className="gap-1.5">
+            <Activity className="h-3.5 w-3.5" />
+            Tasks &amp; Timeline
+          </TabsTrigger>
+          <TabsTrigger value="partners" className="gap-1.5">
+            <Handshake className="h-3.5 w-3.5" />
+            Partners
+            {partnerCount > 0 && (
+              <Badge variant="secondary" className="ml-1 px-1.5 py-0 text-[10px]">
+                {partnerCount}
+              </Badge>
+            )}
+          </TabsTrigger>
+        </TabsList>
+
+        <TabsContent value="documents" className="mt-4">
+          <OneShipDocumentsTab
+            shipmentId={shipmentId}
+            canUpload={canUpload}
+            canVerify={canFullCollab}
+            onDocumentsChanged={triggerRefresh}
+          />
+        </TabsContent>
+
+        <TabsContent value="discrepancies" className="mt-4">
+          <OneShipDiscrepanciesTab
+            shipmentId={shipmentId}
+            refreshKey={refreshKey}
+            canCompare={canFullCollab}
+            canResolve={canFullCollab}
+            onOpenTasksTab={() => setSubTab('tasks')}
+            onDiscrepanciesChanged={triggerRefresh}
+          />
+        </TabsContent>
+
+        <TabsContent value="tasks" className="mt-4">
+          <OneShipTasksTimelineTab shipmentId={shipmentId} refreshKey={refreshKey} />
+        </TabsContent>
+
+        <TabsContent value="partners" className="mt-4">
+          <OneShipPartnersTab
+            shipmentId={shipmentId}
+            isOwner={isOwner}
+            ownerOrgName={summary?.ownerOrgName}
+            partners={summary?.partners || []}
+            onPartnerInvited={triggerRefresh}
+          />
+        </TabsContent>
+      </Tabs>
+    </div>
+  );
+}

@@ -59,6 +59,7 @@ import {
 } from '@/components/ui/table';
 import { cn } from '@/lib/utils';
 import { keepMapSized, worldBoundsMapOptions, capWorldZoomOut, addBaseTileLayer } from '../lib/leafletMap';
+import { OneShipSharedShipmentsBanner } from '../components/oneship/OneShipSharedShipmentsBanner';
 
 interface Shipment {
   id: string;
@@ -714,6 +715,8 @@ export default function VNextShipments() {
           </Button>
         </div>
       </div>
+
+      <OneShipSharedShipmentsBanner />
 
       <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
         {stats.map(stat => {
