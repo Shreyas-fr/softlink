@@ -95,48 +95,26 @@ export function OneShipReadinessCard({
 
   if (!readiness) return null;
 
-  const score = Math.max(0, Math.min(100, Math.round(readiness.score ?? 0)));
-  const status = readiness.status || 'BLOCKED';
-  const checks = Array.isArray(readiness.checks) ? readiness.checks : [];
-  const passedCount = checks.filter((c) => c.passed).length;
+  const raw = readiness as any;
+  const score = Math.max(0, Math.min(100, Math.round(raw.readinessScore ?? raw.score ?? 0)));
+  const status: OneShipReadinessStatus = raw.overallStatus || raw.status || 'BLOCKED';
+  const checks = Array.isArray(raw.checks) ? raw.checks : [];
+  const passedCount = checks.filter((c: any) => c.passed).length;
 
-  const counts = readiness.summary ?? readiness;
-  const verifiedDocs =
-    counts.verifiedDocumentCount ??
-    counts.verifiedDocs ??
-    readiness.verifiedDocumentCount ??
-    readiness.verifiedDocs ??
-    0;
-  const totalDocs =
-    counts.totalDocumentCount ??
-    counts.totalDocs ??
-    readiness.totalDocumentCount ??
-    readiness.totalDocs ??
-    0;
-  const openDiscrepancies =
-    counts.openDiscrepancyCount ??
-    counts.openDiscrepancies ??
-    readiness.openDiscrepancyCount ??
-    readiness.openDiscrepancies ??
-    0;
-  const pendingApprovals =
-    counts.pendingApprovalCount ??
-    counts.pendingApprovals ??
-    readiness.pendingApprovalCount ??
-    readiness.pendingApprovals ??
-    0;
-  const openTasks =
-    counts.openTaskCount ??
-    counts.openTasks ??
-    readiness.openTaskCount ??
-    readiness.openTasks ??
-    0;
-  const missingMandatoryDocs =
-    counts.missingMandatoryDocs ??
-    counts.missingMandatoryDocumentTypes ??
-    readiness.missingMandatoryDocs ??
-    readiness.missingMandatoryDocumentTypes ??
-    [];
+  const vp = raw.verificationProgress ?? {};
+  const toCount = (val: unknown): number =>
+    Array.isArray(val) ? val.length : typeof val === 'number' ? val : 0;
+
+  const verifiedDocs = toCount(vp.verifiedDocuments ?? raw.verifiedDocumentCount ?? raw.verifiedDocs);
+  const totalDocs = toCount(vp.totalLatestDocuments ?? raw.totalDocumentCount ?? raw.totalDocs);
+  const openDiscrepancies = toCount(raw.openDiscrepancies ?? raw.openDiscrepancyCount);
+  const pendingApprovals = toCount(raw.pendingApprovals ?? raw.pendingApprovalCount);
+  const openTasks = toCount(raw.outstandingTasks ?? raw.openTasks ?? raw.openTaskCount);
+  const missingMandatoryDocs: string[] = Array.isArray(raw.missingMandatoryDocuments)
+    ? raw.missingMandatoryDocuments
+    : Array.isArray(raw.missingMandatoryDocs)
+      ? raw.missingMandatoryDocs
+      : [];
 
   return (
     <Card>
