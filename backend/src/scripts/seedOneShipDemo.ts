@@ -4,13 +4,24 @@
  * Usage:
  *   DATABASE_URL="postgresql://..." npx tsx src/scripts/seedOneShipDemo.ts
  *   DATABASE_URL="postgresql://..." npx tsx src/scripts/seedOneShipDemo.ts --reset-demo-shipment
+ *   DATABASE_URL="postgresql://..." npx tsx src/scripts/seedOneShipDemo.ts --pre-extracted-start
  *   DATABASE_URL="postgresql://..." npx tsx src/scripts/seedOneShipDemo.ts --with-partners
  */
 
-import { createHash } from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import { fileURLToPath } from 'node:url';
 import { PrismaClient } from '@prisma/client';
 import { AuthService } from '../services/AuthService.js';
 import { seedSystemRoles } from '../auth/seedRoles.js';
+import { getCachedExtractionFixture } from '../services/docIntelligence/cachedExtractionFixtures.js';
+import { computeDocumentIdempotencyKey } from '../services/docIntelligence/logisticsSchema.js';
+import { runShipmentComparison } from '../services/docIntelligence/DiscrepancyOrchestrator.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const SAMPLE_DOCS_DIR = path.resolve(__dirname, '../../../sample_docs/mismatch');
 
 const DEMO_PASSWORD = process.env.ONESHIP_DEMO_PASSWORD || 'OneShipDemo123!';
 const DEMO_TRANSPORTER_API_KEY =
@@ -193,8 +204,9 @@ async function resetDemoShipmentData(prisma: PrismaClient, shipmentId: string, o
 
 async function main() {
   const args = new Set(process.argv.slice(2));
-  const resetDemoShipment = args.has('--reset-demo-shipment');
-  const withPartners = args.has('--with-partners');
+  const preExtractedStart = args.has('--pre-extracted-start');
+  const resetDemoShipment = args.has('--reset-demo-shipment') || preExtractedStart;
+  const withPartners = args.has('--with-partners') || preExtractedStart;
 
   const prisma = new PrismaClient();
   const authService = new AuthService(prisma);
@@ -391,9 +403,154 @@ async function main() {
       transporterPartnerStatus = partner.status;
     }
 
+    // Optional --pre-extracted-start: invite & accept all 3 demo partners, pre-load Invoice v1 + Packing List v1 (120u)
+    // with stored extraction results (marked "pre-loaded for demo"), and trigger deterministic discrepancy detection.
+    let preExtractedSummary: Record<string, unknown> | null = null;
+    if (preExtractedStart) {
+      const now = new Date();
+      for (const p of [
+        { orgId: seededOrgs.forwarder.orgId, role: 'FREIGHT_FORWARDER', email: seededOrgs.forwarder.email, name: seededOrgs.forwarder.name },
+        { orgId: seededOrgs.broker.orgId, role: 'CUSTOMS_BROKER', email: seededOrgs.broker.email, name: seededOrgs.broker.name },
+        { orgId: seededOrgs.transporter.orgId, role: 'TRANSPORTER', email: seededOrgs.transporter.email, name: seededOrgs.transporter.name },
+      ]) {
+        await prisma.shipmentPartner.upsert({
+          where: { shipmentId_partnerOrgId: { shipmentId: shipment.id, partnerOrgId: p.orgId } },
+          create: {
+            orgId: exporterOrgId,
+            shipmentId: shipment.id,
+            partnerOrgId: p.orgId,
+            partnerRole: p.role,
+            status: 'ACCEPTED',
+            invitedBy: seededOrgs.exporter.userId,
+            invitedEmail: p.email,
+            acceptedAt: now,
+          },
+          update: { partnerRole: p.role, status: 'ACCEPTED', acceptedAt: now },
+        });
+      }
+
+      const preloadedDocs = [
+        { fileName: 'commercial_invoice_INV-2026-001.pdf', documentType: 'COMMERCIAL_INVOICE' as const },
+        { fileName: 'packing_list_PKL-2026-001.pdf', documentType: 'PACKING_LIST' as const },
+      ];
+
+      const loadedDocIds: Array<{ fileName: string; documentType: string; documentVersionId: string }> = [];
+      for (const spec of preloadedDocs) {
+        const pdfPath = path.join(SAMPLE_DOCS_DIR, spec.fileName);
+        const bytes = fs.readFileSync(pdfPath);
+        const storageKey = `files/${randomUUID()}`;
+        await prisma.binaryStore.create({
+          data: { key: storageKey, content: bytes, size: bytes.length },
+        });
+        const attachment = await prisma.attachment.create({
+          data: {
+            orgId: exporterOrgId,
+            entityType: 'shipment',
+            entityId: shipment.id,
+            fileName: spec.fileName,
+            mimeType: 'application/pdf',
+            fileSize: bytes.length,
+            storageKey,
+            storageBackend: 'database',
+            uploadedBy: seededOrgs.exporter.userId,
+            description: `OneShip ${spec.documentType} (pre-loaded for demo)`,
+          },
+        });
+        const docVersion = await prisma.documentVersion.create({
+          data: {
+            orgId: exporterOrgId,
+            shipmentId: shipment.id,
+            attachmentId: attachment.id,
+            documentGroupId: randomUUID(),
+            documentType: spec.documentType,
+            version: 1,
+            isLatest: true,
+            uploadedByOrgId: exporterOrgId,
+            uploadedBy: seededOrgs.exporter.userId,
+            approvalStatus: 'UNVERIFIED',
+          },
+        });
+
+        const correlationId = randomUUID();
+        const fixture = getCachedExtractionFixture(spec.fileName, spec.documentType, correlationId);
+        if (!fixture) {
+          throw new Error(`Missing stored extraction fixture for ${spec.fileName}`);
+        }
+        const idempotencyKey = computeDocumentIdempotencyKey(
+          shipment.id,
+          docVersion.id,
+          1,
+          'logistics-v1',
+        );
+        const job = await prisma.documentProcessingJob.create({
+          data: {
+            orgId: exporterOrgId,
+            shipmentId: shipment.id,
+            documentVersionId: docVersion.id,
+            idempotencyKey,
+            correlationId,
+            schemaVersion: 'logistics-v1',
+            status: 'COMPLETED',
+            attempts: 1,
+            maxAttempts: 3,
+            startedAt: now,
+            completedAt: now,
+          },
+        });
+        await prisma.documentExtractionResult.create({
+          data: {
+            orgId: exporterOrgId,
+            shipmentId: shipment.id,
+            documentVersionId: docVersion.id,
+            jobId: job.id,
+            documentType: fixture.documentType,
+            schemaVersion: 'logistics-v1',
+            fields: fixture.fields as any,
+            warnings: ['Pre-loaded for demo from stored extraction result'] as any,
+            model: fixture.model,
+            durationMs: fixture.durationMs,
+            isCachedFallback: false,
+            verificationStatus: 'UNVERIFIED',
+          },
+        });
+        await prisma.shipmentEvent.create({
+          data: {
+            shipmentId: shipment.id,
+            eventType: 'oneship.document_extracted',
+            description: `[Pre-loaded for demo] ${spec.documentType} v1 (${spec.fileName}) loaded with stored extraction result`,
+            source: 'pre-loaded for demo',
+            eventTime: new Date(),
+            rawPayload: {
+              preloadedForDemo: true,
+              documentVersionId: docVersion.id,
+              documentType: spec.documentType,
+              fileName: spec.fileName,
+            },
+          },
+        });
+        loadedDocIds.push({ fileName: spec.fileName, documentType: spec.documentType, documentVersionId: docVersion.id });
+      }
+
+      const comparison = await runShipmentComparison(prisma, {
+        orgId: exporterOrgId,
+        shipmentId: shipment.id,
+        triggeredBy: seededOrgs.exporter.userId,
+        triggeredByOrgId: exporterOrgId,
+      });
+
+      preExtractedSummary = {
+        documentsPreloaded: loadedDocIds,
+        partnersAccepted: ['FREIGHT_FORWARDER', 'CUSTOMS_BROKER', 'TRANSPORTER'],
+        discrepanciesCreated: comparison.created.length,
+        totalOpenDiscrepancies: comparison.totalOpen,
+      };
+    }
+
     const summary = {
       status: 'ok',
       resetPerformed: resetDemoShipment,
+      preExtractedStart,
+      preExtractedSummary,
       resetDeletedCounts,
       withPartners,
       transporterPartnerStatus,
