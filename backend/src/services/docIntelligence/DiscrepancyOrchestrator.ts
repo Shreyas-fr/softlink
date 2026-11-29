@@ -31,8 +31,16 @@ export interface CreatedDiscrepancySummary {
   correctionTaskId: string | null;
 }
 
+export interface AutoCorrectedDiscrepancySummary {
+  id: string;
+  fieldName: string;
+  discrepancyType: string;
+  correctionTaskId: string | null;
+}
+
 export interface RunShipmentComparisonResult {
   created: CreatedDiscrepancySummary[];
+  autoCorrected: AutoCorrectedDiscrepancySummary[];
   existingCount: number;
   totalOpen: number;
 }
@@ -111,6 +119,10 @@ function buildShipmentContext(shipment: {
   };
 }
 
+function discrepancyKey(fieldName: string, discrepancyType: string): string {
+  return `${fieldName}::${discrepancyType}`;
+}
+
 function isDuplicateDiscrepancy(
   existing: {
     fieldName: string;
@@ -125,11 +137,14 @@ function isDuplicateDiscrepancy(
 ): boolean {
   if (existing.fieldName !== candidate.fieldName) return false;
   if (existing.discrepancyType !== candidate.discrepancyType) return false;
-  if (!sameDocumentIds(existing.documentIds, candidate.documentIds)) return false;
 
+  // Any active (OPEN or ACKNOWLEDGED) discrepancy for the same (fieldName, discrepancyType)
+  // prevents duplicates even across newly uploaded document versions.
   if (existing.reviewStatus === 'OPEN' || existing.reviewStatus === 'ACKNOWLEDGED') {
     return true;
   }
+
+  if (!sameDocumentIds(existing.documentIds, candidate.documentIds)) return false;
 
   return (
     existing.valueA === candidate.valueA &&
@@ -154,7 +169,7 @@ export async function runShipmentComparison(
   });
 
   if (!shipment) {
-    return { created: [], existingCount: 0, totalOpen: 0 };
+    return { created: [], autoCorrected: [], existingCount: 0, totalOpen: 0 };
   }
 
   const latestVersions = await prisma.documentVersion.findMany({
@@ -203,7 +218,7 @@ export async function runShipmentComparison(
     const existingOpen = await prisma.documentDiscrepancy.count({
       where: { orgId, shipmentId, reviewStatus: 'OPEN' },
     });
-    return { created: [], existingCount: 0, totalOpen: existingOpen };
+    return { created: [], autoCorrected: [], existingCount: 0, totalOpen: existingOpen };
   }
 
   const shipmentContext = buildShipmentContext(shipment);
@@ -225,6 +240,98 @@ export async function runShipmentComparison(
   const existingDiscrepancies = await prisma.documentDiscrepancy.findMany({
     where: { orgId, shipmentId },
   });
+
+  // Auto-resolve any OPEN or ACKNOWLEDGED discrepancy whose (fieldName, discrepancyType)
+  // is no longer present in the newly computed candidates for the latest document versions.
+  const activeCandidateKeys = new Set(
+    candidates.map((c) => discrepancyKey(c.fieldName, c.discrepancyType)),
+  );
+  const autoCorrected: AutoCorrectedDiscrepancySummary[] = [];
+  const resolver = triggeredBy ?? 'system';
+
+  for (const existing of existingDiscrepancies) {
+    if (existing.reviewStatus !== 'OPEN' && existing.reviewStatus !== 'ACKNOWLEDGED') {
+      continue;
+    }
+
+    const key = discrepancyKey(existing.fieldName, existing.discrepancyType);
+    if (activeCandidateKeys.has(key)) {
+      continue;
+    }
+
+    const now = new Date();
+    const description = `Discrepancy on ${existing.fieldName} (${existing.discrepancyType}) auto-resolved after corrected document version upload`;
+
+    await prisma.$transaction(async (tx) => {
+      await tx.documentDiscrepancy.update({
+        where: { id: existing.id, orgId },
+        data: {
+          reviewStatus: 'CORRECTED',
+          resolvedBy: resolver,
+          resolvedAt: now,
+        },
+      });
+
+      if (existing.correctionTaskId) {
+        await tx.issue.updateMany({
+          where: { id: existing.correctionTaskId, orgId },
+          data: {
+            status: 'resolved',
+            resolvedAt: now,
+            resolvedBy: resolver,
+            resolution: 'Auto-resolved after corrected document version upload',
+          },
+        });
+      }
+
+      await tx.auditLog.create({
+        data: {
+          orgId,
+          entityType: 'document_discrepancy',
+          entityId: existing.id,
+          action: 'discrepancy.auto_corrected',
+          description,
+          userId: triggeredBy,
+          changes: {
+            shipmentId,
+            fieldName: existing.fieldName,
+            discrepancyType: existing.discrepancyType,
+            previousStatus: existing.reviewStatus,
+            reviewStatus: 'CORRECTED',
+            correctionTaskId: existing.correctionTaskId,
+            autoResolved: true,
+          } as Prisma.InputJsonValue,
+        },
+      });
+
+      await tx.shipmentEvent.create({
+        data: {
+          shipmentId,
+          eventType: 'oneship.discrepancy_resolved',
+          description,
+          source: 'system',
+          eventTime: now,
+          rawPayload: {
+            discrepancyId: existing.id,
+            fieldName: existing.fieldName,
+            reviewStatus: 'CORRECTED',
+            correctionTaskId: existing.correctionTaskId,
+            autoResolved: true,
+          } as Prisma.InputJsonValue,
+        },
+      });
+    });
+
+    existing.reviewStatus = 'CORRECTED';
+    existing.resolvedBy = resolver;
+    existing.resolvedAt = now;
+    autoCorrected.push({
+      id: existing.id,
+      fieldName: existing.fieldName,
+      discrepancyType: existing.discrepancyType,
+      correctionTaskId: existing.correctionTaskId,
+    });
+  }
 
   const created: CreatedDiscrepancySummary[] = [];
   let existingCount = 0;
@@ -333,6 +440,7 @@ export async function runShipmentComparison(
 
   return {
     created,
+    autoCorrected,
     existingCount,
     totalOpen,
   };

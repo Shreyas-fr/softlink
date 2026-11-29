@@ -81,6 +81,27 @@ const docs = [
     ],
   },
   {
+    relPath: 'mismatch/packing_list_PKL-2026-001_v2_corrected.pdf',
+    lines: [
+      'PACKING LIST (REVISED v2)',
+      'Packing List Number: PKL-2026-001-REV2',
+      'Document Date: 2026-11-29',
+      'Shipment Reference: SHP-MUM-HAM-001',
+      'Exporter / Shipper: Mumbai Precision Exports Pvt Ltd, JNPT Nhava Sheva, Mumbai, India',
+      'Consignee: Hamburg Maritime Imports GmbH, HafenCity, Hamburg, Germany',
+      'Notify Party: EuroClear Customs Brokers GmbH, Hamburg, Germany',
+      'Country of Origin: India',
+      'Port of Loading: Nhava Sheva (INNSA), Mumbai, India',
+      'Destination: Hamburg (DEHAM), Germany',
+      'Cargo Description: Industrial Precision Brass Valves - Model PV-200',
+      'Total Quantity: 100 units',
+      'Package Count: 10 wooden crates',
+      'Gross Weight: 1252 kg',
+      'Net Weight: 1100 kg',
+      'Currency: USD',
+    ],
+  },
+  {
     relPath: 'clean/commercial_invoice_clean.pdf',
     lines: [
       'COMMERCIAL INVOICE',

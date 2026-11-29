@@ -172,7 +172,8 @@ export function createDocumentProcessingWorker(
           });
           console.log(
             `[DocumentProcessingWorker] Comparison finished for shipmentId=${job.shipmentId}: ` +
-            `created=${comparison.created.length} existing=${comparison.existingCount} totalOpen=${comparison.totalOpen}`,
+            `created=${comparison.created.length} autoCorrected=${comparison.autoCorrected.length} ` +
+            `existing=${comparison.existingCount} totalOpen=${comparison.totalOpen}`,
           );
         } catch (compareErr: any) {
           console.error(

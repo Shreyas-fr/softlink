@@ -180,7 +180,6 @@ export async function oneshipDocumentRoutes(server: FastifyInstance) {
     });
 
     const uploadedBy = req.user?.sub ?? null;
-    const documentGroupId = rawGroupId || randomUUID();
     const correlationId = randomUUID();
 
     const { documentVersion, job } = await server.prisma.$transaction(async (tx) => {
@@ -200,20 +199,28 @@ export async function oneshipDocumentRoutes(server: FastifyInstance) {
         },
       });
 
-      let nextVersion = 1;
-      if (rawGroupId) {
-        const latest = await tx.documentVersion.findFirst({
-          where: { orgId: ownerOrgId, shipmentId, documentGroupId: rawGroupId },
+      let documentGroupId = rawGroupId || '';
+      if (!documentGroupId) {
+        const existingSlot = await tx.documentVersion.findFirst({
+          where: { orgId: ownerOrgId, shipmentId, documentType, isLatest: true },
           orderBy: { version: 'desc' },
-          select: { version: true },
+          select: { documentGroupId: true },
         });
-        if (latest) {
-          nextVersion = latest.version + 1;
-          await tx.documentVersion.updateMany({
-            where: { orgId: ownerOrgId, shipmentId, documentGroupId: rawGroupId, isLatest: true },
-            data: { isLatest: false },
-          });
-        }
+        documentGroupId = existingSlot?.documentGroupId || randomUUID();
+      }
+
+      let nextVersion = 1;
+      const latestInGroup = await tx.documentVersion.findFirst({
+        where: { orgId: ownerOrgId, shipmentId, documentGroupId },
+        orderBy: { version: 'desc' },
+        select: { version: true },
+      });
+      if (latestInGroup) {
+        nextVersion = latestInGroup.version + 1;
+        await tx.documentVersion.updateMany({
+          where: { orgId: ownerOrgId, shipmentId, documentGroupId, isLatest: true },
+          data: { isLatest: false },
+        });
       }
 
       const createdVersion = await tx.documentVersion.create({
@@ -263,6 +270,7 @@ export async function oneshipDocumentRoutes(server: FastifyInstance) {
           userId: uploadedBy,
           changes: {
             shipmentId,
+            documentGroupId,
             documentType,
             version: createdVersion.version,
             fileName: safeFileName,
@@ -281,6 +289,7 @@ export async function oneshipDocumentRoutes(server: FastifyInstance) {
           eventTime: new Date(),
           rawPayload: {
             documentVersionId: createdVersion.id,
+            documentGroupId,
             documentType,
             version: createdVersion.version,
             fileName: safeFileName,

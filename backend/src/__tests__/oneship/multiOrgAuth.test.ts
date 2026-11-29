@@ -324,17 +324,21 @@ function createMockPrisma(state: MockState): PrismaClient {
       },
     },
     documentVersion: {
-      findFirst: async ({ where }: any) => {
-        return (
-          state.documentVersions.find((d) => {
-            if (where.id && d.id !== where.id) return false;
-            if (where.orgId && d.orgId !== where.orgId) return false;
-            if (where.shipmentId && d.shipmentId !== where.shipmentId) return false;
-            if (where.documentGroupId && d.documentGroupId !== where.documentGroupId) return false;
-            if (where.OR && !matchesChildOr(d, where.OR)) return false;
-            return true;
-          }) ?? null
-        );
+      findFirst: async ({ where, orderBy }: any) => {
+        const matches = state.documentVersions.filter((d) => {
+          if (where.id && d.id !== where.id) return false;
+          if (where.orgId && d.orgId !== where.orgId) return false;
+          if (where.shipmentId && d.shipmentId !== where.shipmentId) return false;
+          if (where.documentGroupId && d.documentGroupId !== where.documentGroupId) return false;
+          if (where.documentType && d.documentType !== where.documentType) return false;
+          if (where.isLatest !== undefined && d.isLatest !== where.isLatest) return false;
+          if (where.OR && !matchesChildOr(d, where.OR)) return false;
+          return true;
+        });
+        if (orderBy?.version === 'desc') {
+          matches.sort((a, b) => b.version - a.version);
+        }
+        return matches[0] ?? null;
       },
       findMany: async ({ where }: any) => {
         return state.documentVersions
@@ -373,7 +377,8 @@ function createMockPrisma(state: MockState): PrismaClient {
           if (
             (!where.orgId || d.orgId === where.orgId) &&
             (!where.shipmentId || d.shipmentId === where.shipmentId) &&
-            (!where.documentGroupId || d.documentGroupId === where.documentGroupId)
+            (!where.documentGroupId || d.documentGroupId === where.documentGroupId) &&
+            (where.isLatest === undefined || d.isLatest === where.isLatest)
           ) {
             Object.assign(d, data);
             count++;
@@ -829,6 +834,148 @@ describe('OneShip Multi-Org Authorization & Collaboration Security', () => {
       expect(state.extractionResults[0].verificationStatus).toBe('VERIFIED');
       expect(state.auditLogs.some((a) => a.action === 'oneship.document_verified')).toBe(true);
       expect(state.events.some((e) => e.eventType === 'oneship.document_verified')).toBe(true);
+    });
+
+    it('auto-increments DocumentVersion in the same documentGroupId on re-upload of same documentType while preserving all prior versions', async () => {
+      const buildMultipart = (fileName: string, docType: string, content: string) => {
+        const boundary = '----OneShipBoundary123';
+        const body = [
+          `--${boundary}`,
+          'Content-Disposition: form-data; name="documentType"',
+          '',
+          docType,
+          `--${boundary}`,
+          `Content-Disposition: form-data; name="file"; filename="${fileName}"`,
+          'Content-Type: text/plain',
+          '',
+          content,
+          `--${boundary}--`,
+          '',
+        ].join('\r\n');
+        return {
+          payload: body,
+          contentType: `multipart/form-data; boundary=${boundary}`,
+        };
+      };
+
+      const v1Form = buildMultipart('packing-list-v1.txt', 'PACKING_LIST', 'Packing List Qty: 120 units');
+      const res1 = await server.inject({
+        method: 'POST',
+        url: `/api/v1/oneship/shipments/${SHIPMENT_ID}/documents`,
+        headers: {
+          'x-test-org-id': ORG_OWNER,
+          'x-test-user-id': 'user-owner',
+          'content-type': v1Form.contentType,
+        },
+        payload: v1Form.payload,
+      });
+      expect(res1.statusCode).toBe(201);
+      const v1 = res1.json().data.documentVersion;
+      const job1 = res1.json().data.job;
+      expect(v1.version).toBe(1);
+      expect(v1.isLatest).toBe(true);
+      expect(v1.approvalStatus).toBe('UNVERIFIED');
+
+      // Upload corrected PACKING_LIST WITHOUT documentGroupId -> auto-reuses v1's documentGroupId
+      const v2Form = buildMultipart('packing-list-v2.txt', 'PACKING_LIST', 'Packing List Qty: 100 units');
+      const res2 = await server.inject({
+        method: 'POST',
+        url: `/api/v1/oneship/shipments/${SHIPMENT_ID}/documents`,
+        headers: {
+          'x-test-org-id': ORG_OWNER,
+          'x-test-user-id': 'user-owner',
+          'content-type': v2Form.contentType,
+        },
+        payload: v2Form.payload,
+      });
+      expect(res2.statusCode).toBe(201);
+      const v2 = res2.json().data.documentVersion;
+      const job2 = res2.json().data.job;
+
+      expect(v2.documentGroupId).toBe(v1.documentGroupId);
+      expect(v2.version).toBe(2);
+      expect(v2.isLatest).toBe(true);
+      expect(v2.approvalStatus).toBe('UNVERIFIED');
+      expect(job2.idempotencyKey).not.toBe(job1.idempotencyKey);
+
+      // Verify v1 is preserved and marked isLatest: false
+      const plVersions = state.documentVersions.filter((d) => d.documentType === 'PACKING_LIST');
+      expect(plVersions).toHaveLength(2);
+      const storedV1 = plVersions.find((d) => d.id === v1.id);
+      expect(storedV1?.isLatest).toBe(false);
+      expect(storedV1?.version).toBe(1);
+      expect(state.attachments).toHaveLength(2);
+    });
+
+    it('requires non-empty resolutionNotes (>= 3 chars) on PATCH /discrepancies/:id for ACKNOWLEDGED and DISMISSED, and never auto-approves documents', async () => {
+      const headers = { 'x-test-org-id': ORG_OWNER, 'x-test-user-id': 'user-owner' };
+
+      // Missing / blank / too-short reason -> 400
+      for (const reviewStatus of ['ACKNOWLEDGED', 'DISMISSED'] as const) {
+        for (const payload of [
+          { reviewStatus },
+          { reviewStatus, resolutionNotes: '   ' },
+          { reviewStatus, resolutionNotes: 'ok' },
+        ]) {
+          const badRes = await server.inject({
+            method: 'PATCH',
+            url: `/api/v1/oneship/discrepancies/${DISCREPANCY_ID}`,
+            headers,
+            payload,
+          });
+          expect(badRes.statusCode).toBe(400);
+          expect(badRes.json().error).toContain('resolutionNotes');
+        }
+      }
+
+      // Cross-org outsider still receives 404/403 even with missing resolutionNotes
+      const outsiderRes = await server.inject({
+        method: 'PATCH',
+        url: `/api/v1/oneship/discrepancies/${DISCREPANCY_ID}`,
+        headers: { 'x-test-org-id': ORG_OUTSIDER },
+        payload: { reviewStatus: 'DISMISSED' },
+      });
+      expect([403, 404]).toContain(outsiderRes.statusCode);
+
+      // ACKNOWLEDGED with valid reason -> 200, persists notes, keeps Issue open, does NOT auto-approve docs
+      const ackRes = await server.inject({
+        method: 'PATCH',
+        url: `/api/v1/oneship/discrepancies/${DISCREPANCY_ID}`,
+        headers,
+        payload: { reviewStatus: 'ACKNOWLEDGED', resolutionNotes: 'Supplier confirmed corrected packing list is incoming' },
+      });
+      expect(ackRes.statusCode).toBe(200);
+      expect(ackRes.json().data.reviewStatus).toBe('ACKNOWLEDGED');
+      expect(state.issues[0].status).toBe('open');
+      expect(state.issues[0].resolution).toBe('Supplier confirmed corrected packing list is incoming');
+      expect(state.documentVersions[0].approvalStatus).toBe('UNVERIFIED');
+      expect(state.extractionResults[0].verificationStatus).toBe('UNVERIFIED');
+
+      // DISMISSED with valid reason -> 200, resolves Issue with notes, writes AuditLog & ShipmentEvent, does NOT auto-approve docs
+      const dismissRes = await server.inject({
+        method: 'PATCH',
+        url: `/api/v1/oneship/discrepancies/${DISCREPANCY_ID}`,
+        headers,
+        payload: { reviewStatus: 'DISMISSED', resolutionNotes: 'Weight variance accepted per customs broker tolerance' },
+      });
+      expect(dismissRes.statusCode).toBe(200);
+      expect(dismissRes.json().data.reviewStatus).toBe('DISMISSED');
+      expect(state.issues[0].status).toBe('resolved');
+      expect(state.issues[0].resolution).toBe('Weight variance accepted per customs broker tolerance');
+      expect(state.documentVersions[0].approvalStatus).toBe('UNVERIFIED');
+      expect(state.extractionResults[0].verificationStatus).toBe('UNVERIFIED');
+
+      const latestAudit = state.auditLogs[state.auditLogs.length - 1];
+      expect(latestAudit.changes).toMatchObject({
+        reviewStatus: 'DISMISSED',
+        resolutionNotes: 'Weight variance accepted per customs broker tolerance',
+      });
+      const latestEvent = state.events[state.events.length - 1];
+      expect(latestEvent.rawPayload).toMatchObject({
+        discrepancyId: DISCREPANCY_ID,
+        reviewStatus: 'DISMISSED',
+        resolutionNotes: 'Weight variance accepted per customs broker tolerance',
+      });
     });
   });
 });

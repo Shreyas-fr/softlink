@@ -660,6 +660,15 @@ export async function oneshipCollaborationRoutes(server: FastifyInstance) {
       throw err;
     }
 
+    const trimmedNotes = resolutionNotes?.trim() ?? '';
+    if ((reviewStatus === 'ACKNOWLEDGED' || reviewStatus === 'DISMISSED') && trimmedNotes.length < 3) {
+      reply.code(400);
+      return {
+        data: null,
+        error: `resolutionNotes (at least 3 characters) is required when marking a discrepancy as ${reviewStatus}`,
+      };
+    }
+
     const now = new Date();
     const isResolved = reviewStatus === 'CORRECTED' || reviewStatus === 'DISMISSED';
 
@@ -673,16 +682,25 @@ export async function oneshipCollaborationRoutes(server: FastifyInstance) {
         },
       });
 
-      if (isResolved && discrepancy.correctionTaskId) {
-        await tx.issue.updateMany({
-          where: { id: discrepancy.correctionTaskId, orgId: access.ownerOrgId },
-          data: {
-            status: 'resolved',
-            resolvedAt: now,
-            resolvedBy: actorId,
-            resolution: resolutionNotes?.trim() || `Discrepancy marked ${reviewStatus}`,
-          },
-        });
+      if (discrepancy.correctionTaskId) {
+        if (isResolved) {
+          await tx.issue.updateMany({
+            where: { id: discrepancy.correctionTaskId, orgId: access.ownerOrgId },
+            data: {
+              status: 'resolved',
+              resolvedAt: now,
+              resolvedBy: actorId,
+              resolution: trimmedNotes || `Discrepancy marked ${reviewStatus}`,
+            },
+          });
+        } else if (trimmedNotes) {
+          await tx.issue.updateMany({
+            where: { id: discrepancy.correctionTaskId, orgId: access.ownerOrgId },
+            data: {
+              resolution: trimmedNotes,
+            },
+          });
+        }
       }
 
       await tx.auditLog.create({
@@ -691,14 +709,14 @@ export async function oneshipCollaborationRoutes(server: FastifyInstance) {
           entityType: 'document_discrepancy',
           entityId: discrepancy.id,
           action: 'oneship.discrepancy_resolved',
-          description: `Discrepancy on ${discrepancy.fieldName} updated to ${reviewStatus}${resolutionNotes ? `: ${resolutionNotes}` : ''}`,
+          description: `Discrepancy on ${discrepancy.fieldName} updated to ${reviewStatus}${trimmedNotes ? `: ${trimmedNotes}` : ''}`,
           userId: actorId,
           changes: {
             shipmentId: discrepancy.shipmentId,
             fieldName: discrepancy.fieldName,
             previousStatus: discrepancy.reviewStatus,
             reviewStatus,
-            resolutionNotes: resolutionNotes?.trim() || null,
+            resolutionNotes: trimmedNotes || null,
             resolvedByOrgId: callerOrgId,
           } as Prisma.InputJsonValue,
         },
@@ -708,14 +726,14 @@ export async function oneshipCollaborationRoutes(server: FastifyInstance) {
         data: {
           shipmentId: discrepancy.shipmentId,
           eventType: 'oneship.discrepancy_resolved',
-          description: `Discrepancy on ${discrepancy.fieldName} marked ${reviewStatus}${resolutionNotes ? ` (${resolutionNotes})` : ''}`,
+          description: `Discrepancy on ${discrepancy.fieldName} marked ${reviewStatus}${trimmedNotes ? ` (${trimmedNotes})` : ''}`,
           source: 'user',
           eventTime: now,
           rawPayload: {
             discrepancyId: discrepancy.id,
             fieldName: discrepancy.fieldName,
             reviewStatus,
-            resolutionNotes: resolutionNotes?.trim() || null,
+            resolutionNotes: trimmedNotes || null,
             resolvedBy: actorId,
             resolvedByOrgId: callerOrgId,
             correctionTaskId: discrepancy.correctionTaskId,

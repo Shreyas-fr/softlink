@@ -682,11 +682,345 @@ describe('OneShip DiscrepancyOrchestrator (idempotency & side effects)', () => {
     });
 
     expect(run2.created).toHaveLength(0);
+    expect(run2.autoCorrected).toHaveLength(0);
     expect(run2.existingCount).toBe(1);
     expect(run2.totalOpen).toBe(1);
     expect(storedDiscrepancies).toHaveLength(1);
     expect(createdIssues).toHaveLength(1);
     expect(createdAuditLogs).toHaveLength(1);
     expect(createdShipmentEvents).toHaveLength(1);
+  });
+
+  it('leaves quantity discrepancy OPEN with zero duplicates on uncorrected Packing List v2 re-upload (120 units)', async () => {
+    const storedDiscrepancies: any[] = [];
+    const createdIssues: any[] = [];
+    const createdAuditLogs: any[] = [];
+    const createdShipmentEvents: any[] = [];
+
+    const invoiceFields = makeInvoiceDoc({ quantity: field(100), grossWeight: field(1250) }).fields;
+    let activePackingListVersion = {
+      id: 'doc-pl-1',
+      orgId: 'org-1',
+      shipmentId: 'ship-1',
+      documentType: 'PACKING_LIST',
+      isLatest: true,
+      uploadedByOrgId: 'org-supplier',
+      extractionResults: [
+        { id: 'ext-pl-1', fields: makePackingListDoc({ quantity: field(120), grossWeight: field(1254) }).fields },
+      ],
+    };
+
+    const txClient = {
+      issue: {
+        create: jest.fn(async ({ data }) => {
+          const row = { id: `issue-${createdIssues.length + 1}`, ...data };
+          createdIssues.push(row);
+          return row;
+        }),
+        updateMany: jest.fn(async ({ where, data }) => {
+          let count = 0;
+          for (const issue of createdIssues) {
+            if (issue.id === where.id && issue.orgId === where.orgId) {
+              Object.assign(issue, data);
+              count++;
+            }
+          }
+          return { count };
+        }),
+      },
+      documentDiscrepancy: {
+        create: jest.fn(async ({ data }) => {
+          const row = { id: `disc-${storedDiscrepancies.length + 1}`, ...data };
+          storedDiscrepancies.push(row);
+          return row;
+        }),
+        update: jest.fn(async ({ where, data }) => {
+          const row = storedDiscrepancies.find((d) => d.id === where.id && d.orgId === where.orgId);
+          Object.assign(row, data);
+          return row;
+        }),
+      },
+      auditLog: {
+        create: jest.fn(async ({ data }) => {
+          const row = { id: `audit-${createdAuditLogs.length + 1}`, ...data };
+          createdAuditLogs.push(row);
+          return row;
+        }),
+      },
+      shipmentEvent: {
+        create: jest.fn(async ({ data }) => {
+          const row = { id: `evt-${createdShipmentEvents.length + 1}`, ...data };
+          createdShipmentEvents.push(row);
+          return row;
+        }),
+      },
+    };
+
+    const mockPrisma = {
+      shipment: {
+        findFirst: jest.fn(async () => ({
+          id: 'ship-1',
+          orgId: 'org-1',
+          reference: 'SHP-2026-100',
+          pickupDate: null,
+          deliveryDate: null,
+          customFieldValues: null,
+          customer: { name: 'Pacific Retail Imports Inc' },
+          origin: { name: 'Shenzhen Warehouse' },
+          destination: { name: 'Port of Los Angeles' },
+        })),
+      },
+      documentVersion: {
+        findMany: jest.fn(async () => [
+          {
+            id: 'doc-inv-1',
+            orgId: 'org-1',
+            shipmentId: 'ship-1',
+            documentType: 'COMMERCIAL_INVOICE',
+            isLatest: true,
+            uploadedByOrgId: 'org-supplier',
+            extractionResults: [{ id: 'ext-inv-1', fields: invoiceFields }],
+          },
+          activePackingListVersion,
+        ]),
+      },
+      organization: {
+        findUnique: jest.fn(async () => ({ name: 'Supplier Co Ltd' })),
+      },
+      documentDiscrepancy: {
+        findMany: jest.fn(async () => storedDiscrepancies.map((d) => ({ ...d }))),
+        count: jest.fn(async () => storedDiscrepancies.filter((d) => d.reviewStatus === 'OPEN').length),
+      },
+      $transaction: jest.fn(async (fn: any) => fn(txClient)),
+    } as unknown as PrismaClient;
+
+    // Initial run: detects quantity mismatch (100 vs 120)
+    const run1 = await runShipmentComparison(mockPrisma, {
+      orgId: 'org-1',
+      shipmentId: 'ship-1',
+      triggeredBy: 'user-1',
+      triggeredByOrgId: 'org-supplier',
+    });
+    expect(run1.created).toHaveLength(1);
+    expect(run1.autoCorrected).toHaveLength(0);
+    expect(run1.totalOpen).toBe(1);
+
+    // Uncorrected Packing List v2 uploaded (new documentVersionId, still 120 units)
+    activePackingListVersion = {
+      id: 'doc-pl-2',
+      orgId: 'org-1',
+      shipmentId: 'ship-1',
+      documentType: 'PACKING_LIST',
+      isLatest: true,
+      uploadedByOrgId: 'org-supplier',
+      extractionResults: [
+        { id: 'ext-pl-2', fields: makePackingListDoc({ quantity: field(120), grossWeight: field(1254) }).fields },
+      ],
+    };
+
+    const run2 = await runShipmentComparison(mockPrisma, {
+      orgId: 'org-1',
+      shipmentId: 'ship-1',
+      triggeredBy: 'user-2',
+      triggeredByOrgId: 'org-supplier',
+    });
+
+    expect(run2.created).toHaveLength(0);
+    expect(run2.autoCorrected).toHaveLength(0);
+    expect(run2.existingCount).toBe(1);
+    expect(run2.totalOpen).toBe(1);
+    expect(storedDiscrepancies).toHaveLength(1);
+    expect(storedDiscrepancies[0].reviewStatus).toBe('OPEN');
+    expect(createdIssues).toHaveLength(1);
+    expect(createdIssues[0].status).toBe('open');
+  });
+
+  it('auto-closes quantity discrepancy as CORRECTED, resolves linked Issue, and writes AuditLog + ShipmentEvent when corrected Packing List v2 (100 units) is uploaded', async () => {
+    const storedDiscrepancies: any[] = [];
+    const createdIssues: any[] = [];
+    const createdAuditLogs: any[] = [];
+    const createdShipmentEvents: any[] = [];
+
+    const invoiceFields = makeInvoiceDoc({ quantity: field(100), grossWeight: field(1250) }).fields;
+    let activePackingListVersion = {
+      id: 'doc-pl-1',
+      orgId: 'org-1',
+      shipmentId: 'ship-1',
+      documentType: 'PACKING_LIST',
+      isLatest: true,
+      uploadedByOrgId: 'org-supplier',
+      extractionResults: [
+        { id: 'ext-pl-1', fields: makePackingListDoc({ quantity: field(120), grossWeight: field(1254) }).fields },
+      ],
+    };
+
+    const txClient = {
+      issue: {
+        create: jest.fn(async ({ data }) => {
+          const row = { id: `issue-${createdIssues.length + 1}`, ...data };
+          createdIssues.push(row);
+          return row;
+        }),
+        updateMany: jest.fn(async ({ where, data }) => {
+          let count = 0;
+          for (const issue of createdIssues) {
+            if (issue.id === where.id && issue.orgId === where.orgId) {
+              Object.assign(issue, data);
+              count++;
+            }
+          }
+          return { count };
+        }),
+      },
+      documentDiscrepancy: {
+        create: jest.fn(async ({ data }) => {
+          const row = { id: `disc-${storedDiscrepancies.length + 1}`, ...data };
+          storedDiscrepancies.push(row);
+          return row;
+        }),
+        update: jest.fn(async ({ where, data }) => {
+          const row = storedDiscrepancies.find((d) => d.id === where.id && d.orgId === where.orgId);
+          Object.assign(row, data);
+          return row;
+        }),
+      },
+      auditLog: {
+        create: jest.fn(async ({ data }) => {
+          const row = { id: `audit-${createdAuditLogs.length + 1}`, ...data };
+          createdAuditLogs.push(row);
+          return row;
+        }),
+      },
+      shipmentEvent: {
+        create: jest.fn(async ({ data }) => {
+          const row = { id: `evt-${createdShipmentEvents.length + 1}`, ...data };
+          createdShipmentEvents.push(row);
+          return row;
+        }),
+      },
+    };
+
+    const mockPrisma = {
+      shipment: {
+        findFirst: jest.fn(async () => ({
+          id: 'ship-1',
+          orgId: 'org-1',
+          reference: 'SHP-2026-100',
+          pickupDate: null,
+          deliveryDate: null,
+          customFieldValues: null,
+          customer: { name: 'Pacific Retail Imports Inc' },
+          origin: { name: 'Shenzhen Warehouse' },
+          destination: { name: 'Port of Los Angeles' },
+        })),
+      },
+      documentVersion: {
+        findMany: jest.fn(async () => [
+          {
+            id: 'doc-inv-1',
+            orgId: 'org-1',
+            shipmentId: 'ship-1',
+            documentType: 'COMMERCIAL_INVOICE',
+            isLatest: true,
+            uploadedByOrgId: 'org-supplier',
+            extractionResults: [{ id: 'ext-inv-1', fields: invoiceFields }],
+          },
+          activePackingListVersion,
+        ]),
+      },
+      organization: {
+        findUnique: jest.fn(async () => ({ name: 'Supplier Co Ltd' })),
+      },
+      documentDiscrepancy: {
+        findMany: jest.fn(async () => storedDiscrepancies.map((d) => ({ ...d }))),
+        count: jest.fn(async () => storedDiscrepancies.filter((d) => d.reviewStatus === 'OPEN').length),
+      },
+      $transaction: jest.fn(async (fn: any) => fn(txClient)),
+    } as unknown as PrismaClient;
+
+    // Step 1: initial mismatch (100 vs 120)
+    const run1 = await runShipmentComparison(mockPrisma, {
+      orgId: 'org-1',
+      shipmentId: 'ship-1',
+      triggeredBy: 'user-1',
+      triggeredByOrgId: 'org-supplier',
+    });
+    expect(run1.created).toHaveLength(1);
+    expect(run1.totalOpen).toBe(1);
+
+    // Step 2: corrected Packing List v2 uploaded (100 units)
+    activePackingListVersion = {
+      id: 'doc-pl-2',
+      orgId: 'org-1',
+      shipmentId: 'ship-1',
+      documentType: 'PACKING_LIST',
+      isLatest: true,
+      uploadedByOrgId: 'org-supplier',
+      extractionResults: [
+        { id: 'ext-pl-2', fields: makePackingListDoc({ quantity: field(100), grossWeight: field(1250) }).fields },
+      ],
+    };
+
+    const run2 = await runShipmentComparison(mockPrisma, {
+      orgId: 'org-1',
+      shipmentId: 'ship-1',
+      triggeredBy: 'user-2',
+      triggeredByOrgId: 'org-supplier',
+    });
+
+    expect(run2.created).toHaveLength(0);
+    expect(run2.autoCorrected).toHaveLength(1);
+    expect(run2.autoCorrected[0]).toMatchObject({
+      id: 'disc-1',
+      fieldName: 'quantity',
+      discrepancyType: 'MISMATCH',
+      correctionTaskId: 'issue-1',
+    });
+    expect(run2.existingCount).toBe(0);
+    expect(run2.totalOpen).toBe(0);
+
+    // Verify DocumentDiscrepancy updated to CORRECTED
+    expect(storedDiscrepancies[0]).toMatchObject({
+      id: 'disc-1',
+      reviewStatus: 'CORRECTED',
+      resolvedBy: 'user-2',
+    });
+    expect(storedDiscrepancies[0].resolvedAt).toBeInstanceOf(Date);
+
+    // Verify linked Issue resolved
+    expect(createdIssues[0]).toMatchObject({
+      id: 'issue-1',
+      status: 'resolved',
+      resolvedBy: 'user-2',
+      resolution: 'Auto-resolved after corrected document version upload',
+    });
+    expect(createdIssues[0].resolvedAt).toBeInstanceOf(Date);
+
+    // Verify AuditLog entry
+    const autoAudit = createdAuditLogs.find((a) => a.action === 'discrepancy.auto_corrected');
+    expect(autoAudit).toBeDefined();
+    expect(autoAudit).toMatchObject({
+      orgId: 'org-1',
+      entityType: 'document_discrepancy',
+      entityId: 'disc-1',
+      action: 'discrepancy.auto_corrected',
+      userId: 'user-2',
+    });
+
+    // Verify ShipmentEvent entry
+    const autoEvent = createdShipmentEvents.find((e) => e.eventType === 'oneship.discrepancy_resolved');
+    expect(autoEvent).toBeDefined();
+    expect(autoEvent).toMatchObject({
+      shipmentId: 'ship-1',
+      eventType: 'oneship.discrepancy_resolved',
+      source: 'system',
+      rawPayload: {
+        discrepancyId: 'disc-1',
+        fieldName: 'quantity',
+        reviewStatus: 'CORRECTED',
+        correctionTaskId: 'issue-1',
+        autoResolved: true,
+      },
+    });
   });
 });
