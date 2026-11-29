@@ -12,7 +12,10 @@ import { assessShipmentReadiness } from '../services/docIntelligence/ReadinessEn
 import { checkAndRecordActorRateLimit } from '../services/docIntelligence/rateLimiter.js';
 import { assessShipmentSla } from '../services/docIntelligence/SlaEscalationEngine.js';
 import { answerShipmentQuestion } from '../services/docIntelligence/ShipmentAssistantService.js';
-import { assessTradeCompliance } from '../services/docIntelligence/TradeComplianceEngine.js';
+import {
+  evaluatePhase4Compliance,
+  type ComplianceOverrideReference,
+} from '../services/docIntelligence/compliance/ComplianceEvaluator.js';
 import { extractDocumentSha256 } from './oneshipDocuments.js';
 
 const LOGISTICS_V1_DIFF_FIELDS = [
@@ -2494,10 +2497,312 @@ export async function oneshipCollaborationRoutes(server: FastifyInstance) {
     return { data: response, error: null };
   });
 
+  const COMPLIANCE_OVERRIDE_ALLOWED_ROLES = new Set<string>(['OWNER', 'CUSTOMS_BROKER']);
+
+  async function buildPhase4ComplianceContext(
+    ownerOrgId: string,
+    shipmentId: string,
+    asOfDate?: Date,
+  ) {
+    const [shipment, documentVersions, overrides] = await Promise.all([
+      server.prisma.shipment.findFirst({
+        where: { id: shipmentId, orgId: ownerOrgId },
+        include: {
+          origin: { select: { country: true } },
+          destination: { select: { country: true } },
+        },
+      }),
+      server.prisma.documentVersion.findMany({
+        where: { orgId: ownerOrgId, shipmentId },
+        include: {
+          attachment: { select: { fileName: true, description: true } },
+          extractionResults: {
+            orderBy: { createdAt: 'desc' },
+            take: 1,
+            select: { fields: true, verificationStatus: true },
+          },
+        },
+        orderBy: [{ createdAt: 'asc' }],
+      }),
+      server.prisma.complianceFindingOverride?.findMany
+        ? server.prisma.complianceFindingOverride.findMany({
+            where: { orgId: ownerOrgId, shipmentId },
+            orderBy: [{ createdAt: 'desc' }],
+          })
+        : Promise.resolve([]),
+    ]);
+
+    if (!shipment) return null;
+
+    const overrideRefs: ComplianceOverrideReference[] = (overrides as any[]).map((ov) => ({
+      id: ov.id,
+      ruleId: ov.ruleId,
+      ruleVersion: ov.ruleVersion,
+      overrideDecision: ov.overrideDecision,
+      justification: ov.justification,
+      reviewerId: ov.reviewerId,
+      reviewerRole: ov.reviewerRole,
+      createdAt: ov.createdAt instanceof Date ? ov.createdAt.toISOString() : String(ov.createdAt),
+      expiresAt: ov.expiresAt instanceof Date ? ov.expiresAt.toISOString() : (ov.expiresAt ?? null),
+    }));
+
+    const evaluation = evaluatePhase4Compliance({
+      shipmentId,
+      originCountry: shipment.origin?.country ?? null,
+      destinationCountry: shipment.destination?.country ?? null,
+      documents: documentVersions.map((doc) => ({
+        id: doc.id,
+        documentType: doc.documentType,
+        version: doc.version,
+        isLatest: doc.isLatest,
+        approvalStatus: doc.approvalStatus,
+        verificationStatus: doc.extractionResults?.[0]?.verificationStatus ?? null,
+        fileName: doc.attachment?.fileName ?? null,
+        sha256: extractDocumentSha256(doc.attachment?.description),
+        sourcePage: 1,
+        extractedFields: (doc.extractionResults?.[0]?.fields ?? null) as Record<string, unknown> | null,
+      })),
+      overrides: overrideRefs,
+      asOfDate,
+    });
+
+    // Preserve backward-compatible `status` & `checks` alongside Phase 4 `overallStatus` & `findings`
+    const legacyStatus =
+      evaluation.overallStatus === 'FAIL'
+        ? 'NON_COMPLIANT'
+        : evaluation.overallStatus === 'REVIEW_REQUIRED'
+          ? 'WARNINGS'
+          : 'COMPLIANT';
+
+    const legacyChecks = evaluation.findings.map((f) => ({
+      code: f.ruleId,
+      label: f.label,
+      severity:
+        f.severity === 'BLOCKING'
+          ? 'REQUIRED'
+          : f.severity === 'ADVISORY'
+            ? 'RECOMMENDED'
+            : 'WARNING',
+      passed: f.effectiveStatus === 'PASS',
+      detail: f.detail,
+      sourceRef: f.documentVersionIds[0],
+      status: f.status,
+      effectiveStatus: f.effectiveStatus,
+    }));
+
+    return {
+      evaluation,
+      overrides: overrideRefs,
+      legacyStatus,
+      legacyChecks,
+    };
+  }
+
   // 25. GET /api/v1/oneship/shipments/:shipmentId/compliance
   server.get('/api/v1/oneship/shipments/:shipmentId/compliance', {
     schema: {
-      description: 'Run deterministic pre-shipment trade compliance assessment for the shipment corridor.',
+      description: 'Run Phase 4 deterministic pre-shipment trade compliance evaluation for the shipment corridor.',
+      tags: ['OneShip Collaboration'],
+      params: {
+        type: 'object',
+        required: ['shipmentId'],
+        properties: {
+          shipmentId: { type: 'string', format: 'uuid' },
+        },
+      },
+      querystring: {
+        type: 'object',
+        properties: {
+          asOf: { type: 'string' },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    const callerOrgId = req.orgId!;
+    const { shipmentId } = req.params as { shipmentId: string };
+    const { asOf } = (req.query ?? {}) as { asOf?: string };
+
+    let asOfDate: Date | undefined;
+    if (asOf) {
+      const parsed = new Date(asOf);
+      if (Number.isNaN(parsed.getTime())) {
+        reply.code(400);
+        return { data: null, error: 'Invalid asOf ISO-8601 timestamp' };
+      }
+      asOfDate = parsed;
+    }
+
+    let access: ShipmentAccessResult;
+    try {
+      access = await assertShipmentAccess(server.prisma, {
+        shipmentId,
+        callerOrgId,
+        action: 'read',
+      });
+    } catch (err) {
+      if (err instanceof ShipmentAccessError) {
+        reply.code(err.statusCode);
+        return { data: null, error: err.message };
+      }
+      throw err;
+    }
+
+    const ctx = await buildPhase4ComplianceContext(access.ownerOrgId, shipmentId, asOfDate);
+    if (!ctx) {
+      reply.code(404);
+      return { data: null, error: 'Shipment not found' };
+    }
+
+    const snapshotCount = server.prisma.shipmentComplianceSnapshot?.count
+      ? await server.prisma.shipmentComplianceSnapshot.count({
+          where: { orgId: access.ownerOrgId, shipmentId },
+        })
+      : 0;
+
+    return {
+      data: {
+        ...ctx.evaluation,
+        status: ctx.legacyStatus,
+        checks: ctx.legacyChecks,
+        overrides: ctx.overrides,
+        snapshotCount,
+      },
+      error: null,
+    };
+  });
+
+  // 26. POST /api/v1/oneship/shipments/:shipmentId/compliance/evaluate
+  server.post('/api/v1/oneship/shipments/:shipmentId/compliance/evaluate', {
+    schema: {
+      description: 'Evaluate Phase 4 trade compliance and persist an immutable ShipmentComplianceSnapshot (never overwrites prior snapshots).',
+      tags: ['OneShip Collaboration'],
+      params: {
+        type: 'object',
+        required: ['shipmentId'],
+        properties: {
+          shipmentId: { type: 'string', format: 'uuid' },
+        },
+      },
+      body: {
+        type: 'object',
+        properties: {
+          asOf: { type: 'string' },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    const callerOrgId = req.orgId!;
+    const actorId = req.user?.sub ?? null;
+    const { shipmentId } = req.params as { shipmentId: string };
+    const { asOf } = (req.body ?? {}) as { asOf?: string };
+
+    let asOfDate: Date | undefined;
+    if (asOf) {
+      const parsed = new Date(asOf);
+      if (Number.isNaN(parsed.getTime())) {
+        reply.code(400);
+        return { data: null, error: 'Invalid asOf ISO-8601 timestamp' };
+      }
+      asOfDate = parsed;
+    }
+
+    let access: ShipmentAccessResult;
+    try {
+      access = await assertShipmentAccess(server.prisma, {
+        shipmentId,
+        callerOrgId,
+        action: 'read',
+      });
+    } catch (err) {
+      if (err instanceof ShipmentAccessError) {
+        reply.code(err.statusCode);
+        return { data: null, error: err.message };
+      }
+      throw err;
+    }
+
+    const ctx = await buildPhase4ComplianceContext(access.ownerOrgId, shipmentId, asOfDate);
+    if (!ctx) {
+      reply.code(404);
+      return { data: null, error: 'Shipment not found' };
+    }
+
+    const evaluatedAt = new Date(ctx.evaluation.evaluatedAt);
+    const snapshot = await server.prisma.$transaction(async (tx) => {
+      const created = await tx.shipmentComplianceSnapshot.create({
+        data: {
+          orgId: access.ownerOrgId,
+          shipmentId,
+          corridor: ctx.evaluation.corridor,
+          rulePackId: ctx.evaluation.rulePackId,
+          rulePackVersion: ctx.evaluation.rulePackVersion,
+          evaluatorVersion: ctx.evaluation.evaluatorVersion,
+          evaluatedAt,
+          evaluatedBy: actorId,
+          overallStatus: ctx.evaluation.overallStatus,
+          complianceScore: ctx.evaluation.complianceScore,
+          findingsJson: ctx.evaluation.findings as unknown as Prisma.InputJsonValue,
+          documentManifestJson: ctx.evaluation.documentManifest as unknown as Prisma.InputJsonValue,
+          referenceDataVersionsJson: ctx.evaluation.referenceDataVersions as unknown as Prisma.InputJsonValue,
+          disclaimer: ctx.evaluation.disclaimer,
+        },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          orgId: access.ownerOrgId,
+          entityType: 'compliance_snapshot',
+          entityId: created.id,
+          action: 'compliance.snapshot_created',
+          description: `Immutable compliance snapshot created (${ctx.evaluation.corridor} / ${ctx.evaluation.rulePackId}@${ctx.evaluation.rulePackVersion} -> ${ctx.evaluation.overallStatus})`,
+          userId: actorId,
+          changes: {
+            shipmentId,
+            snapshotId: created.id,
+            corridor: ctx.evaluation.corridor,
+            rulePackId: ctx.evaluation.rulePackId,
+            rulePackVersion: ctx.evaluation.rulePackVersion,
+            overallStatus: ctx.evaluation.overallStatus,
+            complianceScore: ctx.evaluation.complianceScore,
+          } as Prisma.InputJsonValue,
+        },
+      });
+
+      await tx.shipmentEvent.create({
+        data: {
+          shipmentId,
+          eventType: 'compliance.snapshot_created',
+          description: `Trade compliance snapshot recorded: ${ctx.evaluation.overallStatus} (${ctx.evaluation.complianceScore}%) via ${ctx.evaluation.rulePackId} v${ctx.evaluation.rulePackVersion}`,
+          source: 'system',
+          eventTime: evaluatedAt,
+          rawPayload: {
+            snapshotId: created.id,
+            corridor: ctx.evaluation.corridor,
+            rulePackId: ctx.evaluation.rulePackId,
+            rulePackVersion: ctx.evaluation.rulePackVersion,
+            overallStatus: ctx.evaluation.overallStatus,
+            complianceScore: ctx.evaluation.complianceScore,
+          } as Prisma.InputJsonValue,
+        },
+      });
+
+      return created;
+    });
+
+    reply.code(201);
+    return {
+      data: {
+        snapshot,
+        evaluation: ctx.evaluation,
+      },
+      error: null,
+    };
+  });
+
+  // 27. GET /api/v1/oneship/shipments/:shipmentId/compliance/snapshots
+  server.get('/api/v1/oneship/shipments/:shipmentId/compliance/snapshots', {
+    schema: {
+      description: 'List immutable historical compliance snapshots for a shipment.',
       tags: ['OneShip Collaboration'],
       params: {
         type: 'object',
@@ -2526,53 +2831,219 @@ export async function oneshipCollaborationRoutes(server: FastifyInstance) {
       throw err;
     }
 
-    const [shipment, documentVersions] = await Promise.all([
-      server.prisma.shipment.findFirst({
-        where: { id: shipmentId, orgId: access.ownerOrgId },
-        include: {
-          origin: { select: { country: true } },
-          destination: { select: { country: true } },
+    const snapshots = await server.prisma.shipmentComplianceSnapshot.findMany({
+      where: { orgId: access.ownerOrgId, shipmentId },
+      include: {
+        overrides: {
+          orderBy: [{ createdAt: 'desc' }],
         },
-      }),
-      server.prisma.documentVersion.findMany({
-        where: {
-          orgId: access.ownerOrgId,
-          shipmentId,
-          isLatest: true,
-          approvalStatus: { not: 'QUARANTINED' },
-        },
-        include: {
-          attachment: { select: { fileName: true } },
-          extractionResults: {
-            orderBy: { createdAt: 'desc' },
-            take: 1,
-            select: { fields: true, verificationStatus: true },
-          },
-        },
-        orderBy: [{ createdAt: 'asc' }],
-      }),
-    ]);
+      },
+      orderBy: [{ evaluatedAt: 'desc' }, { createdAt: 'desc' }],
+      take: 50,
+    });
 
-    if (!shipment) {
+    return { data: snapshots, error: null };
+  });
+
+  // 28. POST /api/v1/oneship/shipments/:shipmentId/compliance/overrides
+  server.post('/api/v1/oneship/shipments/:shipmentId/compliance/overrides', {
+    schema: {
+      description: 'Record an audited human compliance override/waiver (OWNER or CUSTOMS_BROKER only). Preserves original finding verbatim.',
+      tags: ['OneShip Collaboration'],
+      params: {
+        type: 'object',
+        required: ['shipmentId'],
+        properties: {
+          shipmentId: { type: 'string', format: 'uuid' },
+        },
+      },
+      body: {
+        type: 'object',
+        required: ['ruleId', 'overrideDecision', 'justification'],
+        properties: {
+          ruleId: { type: 'string', minLength: 2, maxLength: 100 },
+          snapshotId: { type: 'string', format: 'uuid' },
+          overrideDecision: { type: 'string', enum: ['WAIVED', 'ACKNOWLEDGED', 'ACCEPTED_RISK'] },
+          justification: { type: 'string', minLength: 15, maxLength: 2000 },
+          expiresAt: { type: 'string' },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    const callerOrgId = req.orgId!;
+    const actorId = req.user?.sub;
+    const { shipmentId } = req.params as { shipmentId: string };
+
+    if (!actorId) {
+      reply.code(401);
+      return { data: null, error: 'Authentication required' };
+    }
+
+    let access: ShipmentAccessResult;
+    try {
+      access = await assertShipmentAccess(server.prisma, {
+        shipmentId,
+        callerOrgId,
+        action: 'read',
+      });
+    } catch (err) {
+      if (err instanceof ShipmentAccessError) {
+        reply.code(err.statusCode);
+        return { data: null, error: err.message };
+      }
+      throw err;
+    }
+
+    if (!COMPLIANCE_OVERRIDE_ALLOWED_ROLES.has(access.accessRole)) {
+      reply.code(403);
+      return {
+        data: null,
+        error: `Role "${access.accessRole}" is not authorized to record compliance overrides (requires OWNER or CUSTOMS_BROKER).`,
+      };
+    }
+
+    const { ruleId, snapshotId, overrideDecision, justification, expiresAt } = req.body as {
+      ruleId: string;
+      snapshotId?: string;
+      overrideDecision: 'WAIVED' | 'ACKNOWLEDGED' | 'ACCEPTED_RISK';
+      justification: string;
+      expiresAt?: string;
+    };
+
+    const trimmedJustification = justification.trim();
+    if (trimmedJustification.length < 15) {
+      reply.code(400);
+      return { data: null, error: 'Justification must be at least 15 characters.' };
+    }
+
+    let expiresAtDate: Date | null = null;
+    if (expiresAt) {
+      const parsed = new Date(expiresAt);
+      if (Number.isNaN(parsed.getTime())) {
+        reply.code(400);
+        return { data: null, error: 'Invalid expiresAt timestamp.' };
+      }
+      expiresAtDate = parsed;
+    }
+
+    const ctx = await buildPhase4ComplianceContext(access.ownerOrgId, shipmentId);
+    if (!ctx) {
       reply.code(404);
       return { data: null, error: 'Shipment not found' };
     }
 
-    const assessment = assessTradeCompliance({
-      originCountry: shipment.origin?.country ?? null,
-      destinationCountry: shipment.destination?.country ?? null,
-      documents: documentVersions.map((doc) => ({
-        id: doc.id,
-        documentType: doc.documentType,
-        version: doc.version,
-        isLatest: doc.isLatest,
-        approvalStatus: doc.approvalStatus,
-        verificationStatus: doc.extractionResults?.[0]?.verificationStatus ?? null,
-        fileName: doc.attachment?.fileName ?? null,
-        extractedFields: (doc.extractionResults?.[0]?.fields ?? null) as Record<string, unknown> | null,
-      })),
+    const originalFinding = ctx.evaluation.findings.find((f) => f.ruleId === ruleId);
+    if (!originalFinding) {
+      reply.code(404);
+      return { data: null, error: `Compliance rule "${ruleId}" not found in active evaluation.` };
+    }
+
+    const now = new Date();
+    const createdOverride = await server.prisma.$transaction(async (tx) => {
+      const ov = await tx.complianceFindingOverride.create({
+        data: {
+          orgId: access.ownerOrgId,
+          shipmentId,
+          snapshotId: snapshotId ?? null,
+          ruleId: originalFinding.ruleId,
+          ruleVersion: originalFinding.ruleVersion,
+          originalStatus: originalFinding.status,
+          originalFindingJson: originalFinding as unknown as Prisma.InputJsonValue,
+          overrideDecision,
+          justification: trimmedJustification,
+          reviewerId: actorId,
+          reviewerRole: access.accessRole,
+          reviewerOrgId: callerOrgId,
+          expiresAt: expiresAtDate,
+        },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          orgId: access.ownerOrgId,
+          entityType: 'compliance_override',
+          entityId: ov.id,
+          action: 'compliance.finding_overridden',
+          description: `Compliance finding ${originalFinding.ruleId} (original: ${originalFinding.status}) marked ${overrideDecision} by ${access.accessRole}: ${trimmedJustification}`,
+          userId: actorId,
+          changes: {
+            shipmentId,
+            overrideId: ov.id,
+            ruleId: originalFinding.ruleId,
+            ruleVersion: originalFinding.ruleVersion,
+            originalStatus: originalFinding.status,
+            overrideDecision,
+            justification: trimmedJustification,
+            reviewerRole: access.accessRole,
+            reviewerOrgId: callerOrgId,
+          } as Prisma.InputJsonValue,
+        },
+      });
+
+      await tx.shipmentEvent.create({
+        data: {
+          shipmentId,
+          eventType: 'compliance.finding_overridden',
+          description: `Compliance override (${overrideDecision}) recorded for ${originalFinding.label} [original: ${originalFinding.status}] by ${access.accessRole}: ${trimmedJustification}`,
+          source: 'user',
+          eventTime: now,
+          rawPayload: {
+            overrideId: ov.id,
+            ruleId: originalFinding.ruleId,
+            originalStatus: originalFinding.status,
+            overrideDecision,
+            justification: trimmedJustification,
+            reviewerId: actorId,
+            reviewerRole: access.accessRole,
+            reviewerOrgId: callerOrgId,
+          } as Prisma.InputJsonValue,
+        },
+      });
+
+      return ov;
     });
 
-    return { data: assessment, error: null };
+    reply.code(201);
+    return { data: createdOverride, error: null };
+  });
+
+  // 29. GET /api/v1/oneship/shipments/:shipmentId/compliance/overrides
+  server.get('/api/v1/oneship/shipments/:shipmentId/compliance/overrides', {
+    schema: {
+      description: 'List human compliance overrides recorded for a shipment.',
+      tags: ['OneShip Collaboration'],
+      params: {
+        type: 'object',
+        required: ['shipmentId'],
+        properties: {
+          shipmentId: { type: 'string', format: 'uuid' },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    const callerOrgId = req.orgId!;
+    const { shipmentId } = req.params as { shipmentId: string };
+
+    let access: ShipmentAccessResult;
+    try {
+      access = await assertShipmentAccess(server.prisma, {
+        shipmentId,
+        callerOrgId,
+        action: 'read',
+      });
+    } catch (err) {
+      if (err instanceof ShipmentAccessError) {
+        reply.code(err.statusCode);
+        return { data: null, error: err.message };
+      }
+      throw err;
+    }
+
+    const overrides = await server.prisma.complianceFindingOverride.findMany({
+      where: { orgId: access.ownerOrgId, shipmentId },
+      orderBy: [{ createdAt: 'desc' }],
+    });
+
+    return { data: overrides, error: null };
   });
 }

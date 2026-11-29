@@ -4,7 +4,7 @@
  * encryption via `secretVault`.
  */
 
-import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto';
 import { encryptString, decryptString } from '../../security/secretVault.js';
 
 const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
@@ -218,4 +218,148 @@ export function encryptMfaSecret(secretBase32: string): string {
 /** Decrypt an encrypted User.mfaSecret back to Base32. */
 export function decryptMfaSecret(encryptedSecret: string): string {
   return decryptString(encryptedSecret);
+}
+
+// ---------------------------------------------------------------------------
+// Single-Use MFA Recovery Codes (stored strictly as per-code salted scrypt hashes)
+// ---------------------------------------------------------------------------
+
+const RECOVERY_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'; // Excludes ambiguous 0/O/1/I
+const RECOVERY_CODE_DEFAULT_COUNT = 8;
+
+export interface MfaRecoveryCodeRecord {
+  id: string;
+  salt: string;
+  hash: string;
+  usedAt: string | null;
+}
+
+function normalizeRecoveryCode(raw: string): string {
+  return raw.trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
+function hashRecoveryCode(normalized: string, saltHex: string): string {
+  return scryptSync(normalized, saltHex, 32).toString('hex');
+}
+
+function generateSinglePlainRecoveryCode(): string {
+  const bytes = randomBytes(8);
+  let chars = '';
+  for (let i = 0; i < 8; i++) {
+    chars += RECOVERY_CODE_ALPHABET[bytes[i] % RECOVERY_CODE_ALPHABET.length];
+  }
+  return `${chars.slice(0, 4)}-${chars.slice(4, 8)}`;
+}
+
+/**
+ * Generate N single-use recovery codes. Returns plaintext codes ONCE for display
+ * to the user, plus salted scrypt hash records for database storage.
+ */
+export function generateMfaRecoveryCodes(count = RECOVERY_CODE_DEFAULT_COUNT): {
+  plainCodes: string[];
+  hashedRecords: MfaRecoveryCodeRecord[];
+} {
+  const plainCodes: string[] = [];
+  const hashedRecords: MfaRecoveryCodeRecord[] = [];
+
+  for (let i = 0; i < count; i++) {
+    const plain = generateSinglePlainRecoveryCode();
+    const normalized = normalizeRecoveryCode(plain);
+    const salt = randomBytes(16).toString('hex');
+    const hash = hashRecoveryCode(normalized, salt);
+
+    plainCodes.push(plain);
+    hashedRecords.push({
+      id: randomUUID(),
+      salt,
+      hash,
+      usedAt: null,
+    });
+  }
+
+  return { plainCodes, hashedRecords };
+}
+
+export function parseMfaRecoveryCodeRecords(raw: unknown): MfaRecoveryCodeRecord[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter(
+    (item): item is MfaRecoveryCodeRecord =>
+      Boolean(item) &&
+      typeof item === 'object' &&
+      typeof (item as any).id === 'string' &&
+      typeof (item as any).salt === 'string' &&
+      typeof (item as any).hash === 'string' &&
+      ((item as any).usedAt === null || typeof (item as any).usedAt === 'string'),
+  );
+}
+
+export function countRemainingRecoveryCodes(raw: unknown): number {
+  return parseMfaRecoveryCodeRecords(raw).filter((r) => r.usedAt === null).length;
+}
+
+/**
+ * Verify and consume a single-use recovery code using constant-time comparison.
+ * Never mutates the input array; returns an updated copy with `usedAt` stamped.
+ */
+export function consumeMfaRecoveryCode(
+  rawCode: string,
+  storedRaw: unknown,
+  nowIso: string = new Date().toISOString(),
+): {
+  valid: boolean;
+  alreadyUsed: boolean;
+  matchedId: string | null;
+  updatedRecords: MfaRecoveryCodeRecord[];
+  remainingCount: number;
+} {
+  const records = parseMfaRecoveryCodeRecords(storedRaw);
+  const normalized = normalizeRecoveryCode(rawCode);
+  if (normalized.length !== 8) {
+    return {
+      valid: false,
+      alreadyUsed: false,
+      matchedId: null,
+      updatedRecords: records,
+      remainingCount: records.filter((r) => r.usedAt === null).length,
+    };
+  }
+
+  let matchedIndex = -1;
+  let alreadyUsed = false;
+
+  for (let i = 0; i < records.length; i++) {
+    const rec = records[i];
+    const computedHex = hashRecoveryCode(normalized, rec.salt);
+    const computedBuf = Buffer.from(computedHex, 'hex');
+    const storedBuf = Buffer.from(rec.hash, 'hex');
+    if (computedBuf.length === storedBuf.length && timingSafeEqual(computedBuf, storedBuf)) {
+      if (rec.usedAt !== null) {
+        alreadyUsed = true;
+      } else if (matchedIndex === -1) {
+        matchedIndex = i;
+      }
+    }
+  }
+
+  if (matchedIndex === -1) {
+    return {
+      valid: false,
+      alreadyUsed,
+      matchedId: null,
+      updatedRecords: records,
+      remainingCount: records.filter((r) => r.usedAt === null).length,
+    };
+  }
+
+  const updatedRecords = records.map((r, idx) =>
+    idx === matchedIndex ? { ...r, usedAt: nowIso } : { ...r },
+  );
+
+  return {
+    valid: true,
+    alreadyUsed: false,
+    matchedId: records[matchedIndex].id,
+    updatedRecords,
+    remainingCount: updatedRecords.filter((r) => r.usedAt === null).length,
+  };
 }

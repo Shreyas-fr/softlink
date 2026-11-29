@@ -1,9 +1,13 @@
 import { createHash, createHmac, randomBytes } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
+import type { Prisma } from '@prisma/client';
 import {
   buildOtpAuthUri,
+  consumeMfaRecoveryCode,
+  countRemainingRecoveryCodes,
   decryptMfaSecret,
   encryptMfaSecret,
+  generateMfaRecoveryCodes,
   generateMfaSecret,
   verifyAndConsumeTotpCode,
 } from '../services/docIntelligence/MfaService.js';
@@ -92,7 +96,7 @@ export async function oneshipSecurityAuthenticatedRoutes(server: FastifyInstance
 
     const user = await server.prisma.user.findUnique({
       where: { id: userId, organizationId: callerOrgId },
-      select: { mfaEnabled: true, mfaEnrolledAt: true },
+      select: { mfaEnabled: true, mfaEnrolledAt: true, mfaRecoveryCodeHashes: true },
     });
 
     if (!user) {
@@ -104,6 +108,7 @@ export async function oneshipSecurityAuthenticatedRoutes(server: FastifyInstance
       data: {
         mfaEnabled: user.mfaEnabled,
         mfaEnrolledAt: user.mfaEnrolledAt,
+        remainingRecoveryCodes: countRemainingRecoveryCodes(user.mfaRecoveryCodeHashes),
       },
       error: null,
     };
@@ -214,7 +219,7 @@ export async function oneshipSecurityAuthenticatedRoutes(server: FastifyInstance
     const { code } = (req.body ?? {}) as { code?: string };
     const user = await server.prisma.user.findUnique({
       where: { id: userId, organizationId: callerOrgId },
-      select: { id: true, mfaSecret: true },
+      select: { id: true, mfaSecret: true, mfaLastUsedStep: true },
     });
 
     if (!user) {
@@ -236,8 +241,14 @@ export async function oneshipSecurityAuthenticatedRoutes(server: FastifyInstance
     }
 
     const totpResult = code ? verifyAndConsumeTotpCode(user.id, secretBase32, code) : { valid: false, replayed: false, matchedStep: null };
-    if (!totpResult.valid) {
-      if (totpResult.replayed) {
+    const dbStepReplayed =
+      totpResult.valid &&
+      totpResult.matchedStep !== null &&
+      typeof user.mfaLastUsedStep === 'number' &&
+      totpResult.matchedStep <= user.mfaLastUsedStep;
+
+    if (!totpResult.valid || dbStepReplayed) {
+      if (totpResult.replayed || dbStepReplayed) {
         await server.prisma.auditLog.create({
           data: {
             orgId: callerOrgId,
@@ -258,12 +269,16 @@ export async function oneshipSecurityAuthenticatedRoutes(server: FastifyInstance
     }
 
     const enrolledAt = new Date();
+    const { plainCodes, hashedRecords } = generateMfaRecoveryCodes(8);
+
     await server.prisma.$transaction(async (tx) => {
       await tx.user.update({
         where: { id: user.id, organizationId: callerOrgId },
         data: {
           mfaEnabled: true,
           mfaEnrolledAt: enrolledAt,
+          mfaLastUsedStep: totpResult.matchedStep,
+          mfaRecoveryCodeHashes: hashedRecords as unknown as Prisma.InputJsonValue,
         },
       });
 
@@ -273,7 +288,7 @@ export async function oneshipSecurityAuthenticatedRoutes(server: FastifyInstance
           entityType: 'user',
           entityId: user.id,
           action: 'security.mfa_enabled',
-          description: 'TOTP MFA verified and enabled',
+          description: 'TOTP MFA verified and enabled; 8 single-use hashed recovery codes generated',
           userId: user.id,
           ipAddress: req.ip ?? null,
           userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
@@ -285,6 +300,8 @@ export async function oneshipSecurityAuthenticatedRoutes(server: FastifyInstance
       data: {
         mfaEnabled: true,
         mfaEnrolledAt: enrolledAt,
+        recoveryCodes: plainCodes,
+        remainingRecoveryCodes: plainCodes.length,
       },
       error: null,
     };
@@ -297,9 +314,9 @@ export async function oneshipSecurityAuthenticatedRoutes(server: FastifyInstance
       tags: ['OneShip Security'],
       body: {
         type: 'object',
-        required: ['code'],
         properties: {
           code: { type: 'string', minLength: 6, maxLength: 10 },
+          recoveryCode: { type: 'string', minLength: 8, maxLength: 16 },
         },
       },
     },
@@ -330,10 +347,21 @@ export async function oneshipSecurityAuthenticatedRoutes(server: FastifyInstance
       return { data: null, error: 'Too many MFA verification attempts. Please retry later.' };
     }
 
-    const { code } = (req.body ?? {}) as { code?: string };
+    const { code, recoveryCode } = (req.body ?? {}) as { code?: string; recoveryCode?: string };
+    if (!code && !recoveryCode) {
+      reply.code(400);
+      return { data: null, error: 'Either a 6-digit TOTP code or a single-use recoveryCode is required' };
+    }
+
     const user = await server.prisma.user.findUnique({
       where: { id: userId, organizationId: callerOrgId },
-      select: { id: true, mfaSecret: true, mfaEnabled: true },
+      select: {
+        id: true,
+        mfaSecret: true,
+        mfaEnabled: true,
+        mfaLastUsedStep: true,
+        mfaRecoveryCodeHashes: true,
+      },
     });
 
     if (!user) {
@@ -342,6 +370,212 @@ export async function oneshipSecurityAuthenticatedRoutes(server: FastifyInstance
     }
 
     if (!user.mfaEnabled || !user.mfaSecret) {
+      reply.code(400);
+      return { data: null, error: 'MFA is not enabled for this account' };
+    }
+
+    let usedRecoveryCode = false;
+    if (recoveryCode) {
+      const consumed = consumeMfaRecoveryCode(recoveryCode, user.mfaRecoveryCodeHashes);
+      if (!consumed.valid) {
+        reply.code(400);
+        return {
+          data: null,
+          error: consumed.alreadyUsed
+            ? 'Recovery code has already been used'
+            : 'Invalid recovery code',
+        };
+      }
+      usedRecoveryCode = true;
+    } else {
+      let secretBase32: string;
+      try {
+        secretBase32 = decryptMfaSecret(user.mfaSecret);
+      } catch {
+        reply.code(400);
+        return { data: null, error: 'Stored MFA secret could not be decrypted' };
+      }
+
+      const totpResult = code ? verifyAndConsumeTotpCode(user.id, secretBase32, code) : { valid: false, replayed: false, matchedStep: null };
+      const dbStepReplayed =
+        totpResult.valid &&
+        totpResult.matchedStep !== null &&
+        typeof user.mfaLastUsedStep === 'number' &&
+        totpResult.matchedStep <= user.mfaLastUsedStep;
+
+      if (!totpResult.valid || dbStepReplayed) {
+        if (totpResult.replayed || dbStepReplayed) {
+          await server.prisma.auditLog.create({
+            data: {
+              orgId: callerOrgId,
+              entityType: 'user',
+              entityId: user.id,
+              action: 'security.mfa_replay_rejected',
+              description: 'Replayed TOTP code rejected on MFA disable',
+              userId: user.id,
+              ipAddress: req.ip ?? null,
+              userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
+            },
+          });
+          reply.code(400);
+          return { data: null, error: 'TOTP code has already been used; wait for the next 30-second code' };
+        }
+        reply.code(400);
+        return { data: null, error: 'Invalid TOTP verification code' };
+      }
+    }
+
+    await server.prisma.$transaction(async (tx) => {
+      await tx.user.update({
+        where: { id: user.id, organizationId: callerOrgId },
+        data: {
+          mfaSecret: null,
+          mfaEnabled: false,
+          mfaEnrolledAt: null,
+          mfaLastUsedStep: null,
+          mfaRecoveryCodeHashes: null as unknown as Prisma.InputJsonValue,
+        },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          orgId: callerOrgId,
+          entityType: 'user',
+          entityId: user.id,
+          action: 'security.mfa_disabled',
+          description: usedRecoveryCode
+            ? 'TOTP MFA disabled using a single-use recovery code'
+            : 'TOTP MFA disabled after code verification',
+          userId: user.id,
+          ipAddress: req.ip ?? null,
+          userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
+        },
+      });
+    });
+
+    return {
+      data: {
+        mfaEnabled: false,
+        mfaEnrolledAt: null,
+      },
+      error: null,
+    };
+  });
+
+  // 4b. POST /api/v1/oneship/security/mfa/recovery-codes/verify
+  server.post('/api/v1/oneship/security/mfa/recovery-codes/verify', {
+    schema: {
+      description: 'Verify and consume a single-use MFA recovery code.',
+      tags: ['OneShip Security'],
+      body: {
+        type: 'object',
+        required: ['recoveryCode'],
+        properties: {
+          recoveryCode: { type: 'string', minLength: 8, maxLength: 16 },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    const userId = req.user?.sub;
+    const callerOrgId = req.orgId!;
+    if (!userId) {
+      reply.code(401);
+      return { data: null, error: 'Authentication required' };
+    }
+
+    const mfaRate = checkAndRecordActorRateLimit(`mfa_recovery:${callerOrgId}:${userId}`, Date.now(), MFA_RATE_LIMIT);
+    if (!mfaRate.allowed) {
+      reply.header('Retry-After', String(mfaRate.retryAfterSeconds));
+      reply.code(429);
+      return { data: null, error: 'Too many recovery code attempts. Please retry later.' };
+    }
+
+    const { recoveryCode } = (req.body ?? {}) as { recoveryCode?: string };
+    const user = await server.prisma.user.findUnique({
+      where: { id: userId, organizationId: callerOrgId },
+      select: { id: true, mfaEnabled: true, mfaRecoveryCodeHashes: true },
+    });
+
+    if (!user || !user.mfaEnabled) {
+      reply.code(400);
+      return { data: null, error: 'MFA is not enabled for this account' };
+    }
+
+    const consumed = consumeMfaRecoveryCode(recoveryCode ?? '', user.mfaRecoveryCodeHashes);
+    if (!consumed.valid) {
+      reply.code(400);
+      return {
+        data: null,
+        error: consumed.alreadyUsed ? 'Recovery code has already been used' : 'Invalid recovery code',
+      };
+    }
+
+    await server.prisma.$transaction(async (tx) => {
+      await tx.user.update({
+        where: { id: user.id, organizationId: callerOrgId },
+        data: {
+          mfaRecoveryCodeHashes: consumed.updatedRecords as unknown as Prisma.InputJsonValue,
+        },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          orgId: callerOrgId,
+          entityType: 'user',
+          entityId: user.id,
+          action: 'security.mfa_recovery_code_used',
+          description: `Single-use MFA recovery code consumed (${consumed.remainingCount} remaining)`,
+          userId: user.id,
+          ipAddress: req.ip ?? null,
+          userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
+        },
+      });
+    });
+
+    return {
+      data: {
+        verified: true,
+        remainingRecoveryCodes: consumed.remainingCount,
+      },
+      error: null,
+    };
+  });
+
+  // 4c. POST /api/v1/oneship/security/mfa/recovery-codes/regenerate
+  server.post('/api/v1/oneship/security/mfa/recovery-codes/regenerate', {
+    schema: {
+      description: 'Regenerate 8 single-use MFA recovery codes after verifying a valid TOTP code.',
+      tags: ['OneShip Security'],
+      body: {
+        type: 'object',
+        required: ['code'],
+        properties: {
+          code: { type: 'string', minLength: 6, maxLength: 10 },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    const userId = req.user?.sub;
+    const callerOrgId = req.orgId!;
+    if (!userId) {
+      reply.code(401);
+      return { data: null, error: 'Authentication required' };
+    }
+
+    const mfaRate = checkAndRecordActorRateLimit(`mfa_regen:${callerOrgId}:${userId}`, Date.now(), MFA_RATE_LIMIT);
+    if (!mfaRate.allowed) {
+      reply.header('Retry-After', String(mfaRate.retryAfterSeconds));
+      reply.code(429);
+      return { data: null, error: 'Too many MFA verification attempts. Please retry later.' };
+    }
+
+    const { code } = (req.body ?? {}) as { code?: string };
+    const user = await server.prisma.user.findUnique({
+      where: { id: userId, organizationId: callerOrgId },
+      select: { id: true, mfaEnabled: true, mfaSecret: true, mfaLastUsedStep: true },
+    });
+
+    if (!user || !user.mfaEnabled || !user.mfaSecret) {
       reply.code(400);
       return { data: null, error: 'MFA is not enabled for this account' };
     }
@@ -355,34 +589,31 @@ export async function oneshipSecurityAuthenticatedRoutes(server: FastifyInstance
     }
 
     const totpResult = code ? verifyAndConsumeTotpCode(user.id, secretBase32, code) : { valid: false, replayed: false, matchedStep: null };
-    if (!totpResult.valid) {
-      if (totpResult.replayed) {
-        await server.prisma.auditLog.create({
-          data: {
-            orgId: callerOrgId,
-            entityType: 'user',
-            entityId: user.id,
-            action: 'security.mfa_replay_rejected',
-            description: 'Replayed TOTP code rejected on MFA disable',
-            userId: user.id,
-            ipAddress: req.ip ?? null,
-            userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
-          },
-        });
-        reply.code(400);
-        return { data: null, error: 'TOTP code has already been used; wait for the next 30-second code' };
-      }
+    const dbStepReplayed =
+      totpResult.valid &&
+      totpResult.matchedStep !== null &&
+      typeof user.mfaLastUsedStep === 'number' &&
+      totpResult.matchedStep <= user.mfaLastUsedStep;
+
+    if (!totpResult.valid || dbStepReplayed) {
       reply.code(400);
-      return { data: null, error: 'Invalid TOTP verification code' };
+      return {
+        data: null,
+        error:
+          totpResult.replayed || dbStepReplayed
+            ? 'TOTP code has already been used; wait for the next 30-second code'
+            : 'Invalid TOTP verification code',
+      };
     }
+
+    const { plainCodes, hashedRecords } = generateMfaRecoveryCodes(8);
 
     await server.prisma.$transaction(async (tx) => {
       await tx.user.update({
         where: { id: user.id, organizationId: callerOrgId },
         data: {
-          mfaSecret: null,
-          mfaEnabled: false,
-          mfaEnrolledAt: null,
+          mfaLastUsedStep: totpResult.matchedStep,
+          mfaRecoveryCodeHashes: hashedRecords as unknown as Prisma.InputJsonValue,
         },
       });
 
@@ -391,8 +622,8 @@ export async function oneshipSecurityAuthenticatedRoutes(server: FastifyInstance
           orgId: callerOrgId,
           entityType: 'user',
           entityId: user.id,
-          action: 'security.mfa_disabled',
-          description: 'TOTP MFA disabled after code verification',
+          action: 'security.mfa_recovery_codes_regenerated',
+          description: '8 single-use hashed MFA recovery codes regenerated',
           userId: user.id,
           ipAddress: req.ip ?? null,
           userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
@@ -402,8 +633,8 @@ export async function oneshipSecurityAuthenticatedRoutes(server: FastifyInstance
 
     return {
       data: {
-        mfaEnabled: false,
-        mfaEnrolledAt: null,
+        recoveryCodes: plainCodes,
+        remainingRecoveryCodes: plainCodes.length,
       },
       error: null,
     };
