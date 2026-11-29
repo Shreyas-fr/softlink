@@ -134,6 +134,8 @@ model Shipment {
   documentExtractionResults DocumentExtractionResult[]
   documentDiscrepancies     DocumentDiscrepancy[]
   integrationEvents         IntegrationEvent[]
+  complianceSnapshots       ShipmentComplianceSnapshot[]
+  complianceOverrides       ComplianceFindingOverride[]
 
   consolidationShipment ConsolidationShipment?
   @@index([customerId])
@@ -2871,4 +2873,57 @@ model IntegrationEvent {
 
   @@unique([orgId, idempotencyKey])
   @@index([orgId, shipmentId])
+}
+
+/// Immutable point-in-time Phase 4 trade compliance evaluation snapshot.
+/// Re-evaluation always inserts a new row; previous snapshots are never overwritten.
+model ShipmentComplianceSnapshot {
+  id                        String   @id @default(uuid())
+  orgId                     String
+  shipmentId                String
+  corridor                  String
+  rulePackId                String
+  rulePackVersion           String
+  evaluatorVersion          String
+  evaluatedAt               DateTime @default(now())
+  evaluatedBy               String?
+  overallStatus             String   // PASS | REVIEW_REQUIRED | FAIL
+  complianceScore           Int
+  findingsJson              Json
+  documentManifestJson      Json
+  referenceDataVersionsJson Json
+  disclaimer                String
+  createdAt                 DateTime @default(now())
+
+  shipment  Shipment                    @relation(fields: [shipmentId], references: [id], onDelete: Cascade)
+  overrides ComplianceFindingOverride[]
+
+  @@index([orgId, shipmentId, evaluatedAt])
+  @@index([shipmentId, rulePackVersion])
+}
+
+/// Audited human override / waiver for a compliance finding.
+/// Preserves the original finding verbatim and never erases it.
+model ComplianceFindingOverride {
+  id                  String    @id @default(uuid())
+  orgId               String
+  shipmentId          String
+  snapshotId          String?
+  ruleId              String
+  ruleVersion         String
+  originalStatus      String    // PASS | REVIEW_REQUIRED | FAIL
+  originalFindingJson Json
+  overrideDecision    String    // WAIVED | ACKNOWLEDGED | ACCEPTED_RISK
+  justification       String
+  reviewerId          String
+  reviewerRole        String
+  reviewerOrgId       String
+  expiresAt           DateTime?
+  createdAt           DateTime  @default(now())
+
+  shipment Shipment                    @relation(fields: [shipmentId], references: [id], onDelete: Cascade)
+  snapshot ShipmentComplianceSnapshot? @relation(fields: [snapshotId], references: [id], onDelete: SetNull)
+
+  @@index([orgId, shipmentId, ruleId])
+  @@index([snapshotId])
 }

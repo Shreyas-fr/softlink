@@ -423,9 +423,11 @@ model User {
   lockedUntil         DateTime?
 
   // MFA (TOTP)
-  mfaSecret     String?
-  mfaEnabled    Boolean   @default(false)
-  mfaEnrolledAt DateTime?
+  mfaSecret             String?
+  mfaEnabled            Boolean   @default(false)
+  mfaEnrolledAt         DateTime?
+  mfaLastUsedStep       Int?
+  mfaRecoveryCodeHashes Json?
 
   // Timestamps
   createdAt DateTime @default(now())
