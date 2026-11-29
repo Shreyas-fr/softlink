@@ -73,9 +73,12 @@ function normalizeDiffPayload(
   fields: OneShipDocumentDiffField[];
   resolvedDiscrepanciesCount: number;
 } {
-  const fromVersion = diff.fromVersion ?? diff.from ?? fallbackFrom;
-  const toVersion = diff.toVersion ?? diff.to ?? fallbackTo;
-  const fields = diff.changes ?? diff.changedFields ?? diff.diffs ?? [];
+  const extractVer = (v: any, fb: number): number =>
+    typeof v === 'number' ? v : typeof v?.version === 'number' ? v.version : fb;
+  const fromVersion = extractVer(diff.fromVersion ?? diff.from, fallbackFrom);
+  const toVersion = extractVer(diff.toVersion ?? diff.to, fallbackTo);
+  const allFields = diff.changes ?? diff.changedFields ?? diff.diffs ?? [];
+  const fields = allFields.filter((f: any) => (f.changeType ?? 'CHANGED') !== 'UNCHANGED');
   const resolvedDiscrepanciesCount =
     typeof diff.resolvedDiscrepanciesCount === 'number'
       ? diff.resolvedDiscrepanciesCount
