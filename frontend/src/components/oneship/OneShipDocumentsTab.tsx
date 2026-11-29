@@ -65,6 +65,17 @@ interface OneShipDocumentsTabProps {
 
 const ACTIVE_JOB_STATUSES = new Set(['QUEUED', 'PROCESSING']);
 
+function formatElapsedSeconds(startIso?: string | null, nowMs?: number): string {
+  if (!startIso) return '0s';
+  const startMs = Date.parse(startIso);
+  if (Number.isNaN(startMs)) return '0s';
+  const elapsedSec = Math.max(0, Math.floor(((nowMs ?? Date.now()) - startMs) / 1000));
+  if (elapsedSec < 60) return `${elapsedSec}s`;
+  const mins = Math.floor(elapsedSec / 60);
+  const secs = elapsedSec % 60;
+  return `${mins}m ${secs}s`;
+}
+
 function confidenceVariant(confidence: number): 'success' | 'warning' | 'destructive' {
   if (confidence >= 0.85) return 'success';
   if (confidence >= 0.6) return 'warning';
@@ -101,6 +112,9 @@ export function OneShipDocumentsTab({
 
   // Verification busy state
   const [verifyingId, setVerifyingId] = useState<string | null>(null);
+
+  // Live 1-second clock for active job elapsed timers
+  const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   const loadDocuments = useCallback(
     async (showSpinner = false) => {
@@ -144,6 +158,16 @@ export function OneShipDocumentsTab({
     [documents],
   );
 
+  // 1-second tick for live elapsed timer whenever any job is QUEUED or PROCESSING
+  useEffect(() => {
+    if (activeJobIds.length === 0) return;
+    setNowMs(Date.now());
+    const tick = window.setInterval(() => {
+      setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(tick);
+  }, [activeJobIds.length]);
+
   useEffect(() => {
     if (activeJobIds.length === 0) return;
     const timer = window.setInterval(async () => {
@@ -169,7 +193,14 @@ export function OneShipDocumentsTab({
               const updated = byId.get(doc.job.id);
               return {
                 ...doc,
-                job: { ...doc.job, status: updated.status, attempts: updated.attempts, errorMessage: updated.errorMessage },
+                job: {
+                  ...doc.job,
+                  status: updated.status,
+                  attempts: updated.attempts,
+                  errorMessage: updated.errorMessage,
+                  startedAt: updated.startedAt ?? doc.job.startedAt,
+                  updatedAt: updated.updatedAt ?? doc.job.updatedAt,
+                },
               };
             }),
           );
@@ -211,6 +242,7 @@ export function OneShipDocumentsTab({
       if (json.data?.documentVersion?.id) {
         setExpandedIds((prev) => new Set(prev).add(json.data.documentVersion.id));
       }
+      setNowMs(Date.now());
       await loadDocuments(false);
       onDocumentsChanged?.();
     } catch (err: any) {
@@ -242,13 +274,14 @@ export function OneShipDocumentsTab({
       }
 
       toast.success(
-        `Uploaded ${formatDocumentType(versionDialogTarget.documentType)} v${json.data?.documentVersion?.version ?? versionDialogTarget.currentVersion + 1}`,
+        `Uploaded ${formatDocumentType(versionDialogTarget.documentType)} v${json.data?.documentVersion?.version ?? versionDialogTarget.currentVersion + 1} — AI extraction queued`,
       );
       if (json.data?.documentVersion?.id) {
         setExpandedIds((prev) => new Set(prev).add(json.data.documentVersion.id));
       }
       setVersionDialogTarget(null);
       setVersionFile(null);
+      setNowMs(Date.now());
       await loadDocuments(false);
       onDocumentsChanged?.();
     } catch (err: any) {
@@ -353,7 +386,7 @@ export function OneShipDocumentsTab({
                   {uploading ? (
                     <>
                       <Loader2 className="h-4 w-4 animate-spin" />
-                      Uploading...
+                      Uploading &amp; Queuing...
                     </>
                   ) : (
                     <>
@@ -364,6 +397,12 @@ export function OneShipDocumentsTab({
                 </Button>
               </div>
             </form>
+            {uploading && (
+              <div className="mt-3 flex items-center gap-2 rounded-md border border-info/30 bg-info/10 px-3 py-2 text-xs text-info">
+                <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin" />
+                <span>Uploading document and queuing AI extraction with Ollama…</span>
+              </div>
+            )}
           </CardContent>
         </Card>
       )}
@@ -482,7 +521,10 @@ export function OneShipDocumentsTab({
                             </Badge>
                           )}
                           {extraction?.isCachedFallback === true && (
-                            <Badge variant="warning">Cached fallback</Badge>
+                            <Badge variant="warning" className="gap-1 font-medium">
+                              <AlertTriangle className="h-3 w-3" />
+                              Cached fallback
+                            </Badge>
                           )}
                         </div>
 
@@ -536,6 +578,30 @@ export function OneShipDocumentsTab({
                         </div>
                       </div>
 
+                      {doc.job && ACTIVE_JOB_STATUSES.has(doc.job.status) && (
+                        <div
+                          className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-md border border-info/30 bg-info/10 px-3 py-2.5 text-xs"
+                          role="status"
+                          aria-live="polite"
+                        >
+                          <div className="flex items-center gap-2 text-info">
+                            <Loader2 className="h-4 w-4 shrink-0 animate-spin" />
+                            <span className="font-medium">
+                              {doc.job.status === 'QUEUED'
+                                ? 'Queued for AI extraction'
+                                : 'Extracting structured fields with Ollama…'}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2 text-muted-foreground">
+                            <span className="inline-flex items-center gap-1 rounded bg-background/80 px-2 py-0.5 font-mono text-xs font-medium text-foreground tabular-nums">
+                              <Clock className="h-3 w-3 text-info" />
+                              Elapsed: {formatElapsedSeconds(doc.job.startedAt || doc.job.createdAt, nowMs)}
+                            </span>
+                            <span className="text-xs text-muted-foreground">(typical: 45–55s)</span>
+                          </div>
+                        </div>
+                      )}
+
                       {doc.job?.status === 'FAILED' && doc.job.errorMessage && (
                         <div className="mt-2.5 flex items-center gap-2 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-xs text-destructive">
                           <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
@@ -556,7 +622,10 @@ export function OneShipDocumentsTab({
                                 <Badge variant="warning">Unverified</Badge>
                               )}
                               {extraction?.isCachedFallback === true && (
-                                <Badge variant="warning">Cached fallback</Badge>
+                                <Badge variant="warning" className="gap-1 font-medium">
+                                  <AlertTriangle className="h-3 w-3" />
+                                  Cached fallback
+                                </Badge>
                               )}
                               {extraction?.model && (
                                 <span className="text-muted-foreground">

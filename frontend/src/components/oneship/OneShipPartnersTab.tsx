@@ -48,6 +48,36 @@ interface OneShipPartnersTabProps {
   onPartnerInvited?: () => void;
 }
 
+interface DemoPartnerPreset {
+  id: string;
+  name: string;
+  role: OneShipPartnerRole;
+  email: string;
+}
+
+const CUSTOM_ORG_PRESET = 'custom';
+
+const DEMO_PARTNER_PRESETS: DemoPartnerPreset[] = [
+  {
+    id: 'edb27f76-e6b0-401a-99ea-f7244f1f241e',
+    name: 'Demo Freight Forwarder',
+    role: 'FREIGHT_FORWARDER',
+    email: 'forwarder@oneship.demo',
+  },
+  {
+    id: '524bad7b-1681-4a02-9b31-acc938bbe101',
+    name: 'Demo Customs Broker',
+    role: 'CUSTOMS_BROKER',
+    email: 'broker@oneship.demo',
+  },
+  {
+    id: '5b6c0a27-312a-4956-a2e3-8054018f14a5',
+    name: 'Demo Transporter',
+    role: 'TRANSPORTER',
+    email: 'transporter@oneship.demo',
+  },
+];
+
 function partnerStatusVariant(status?: string | null): BadgeTone {
   switch (status?.toUpperCase()) {
     case 'ACCEPTED':
@@ -68,10 +98,28 @@ export function OneShipPartnersTab({
   partners,
   onPartnerInvited,
 }: OneShipPartnersTabProps) {
+  const [selectedPreset, setSelectedPreset] = useState<string>(CUSTOM_ORG_PRESET);
   const [partnerOrgId, setPartnerOrgId] = useState('');
   const [partnerRole, setPartnerRole] = useState<OneShipPartnerRole>('FREIGHT_FORWARDER');
   const [invitedEmail, setInvitedEmail] = useState('');
   const [submitting, setSubmitting] = useState(false);
+
+  const partnerStatusByOrgId = new Map(partners.map((p) => [p.partnerOrgId, p.status]));
+
+  const handlePresetChange = (value: string) => {
+    setSelectedPreset(value);
+    if (value === CUSTOM_ORG_PRESET) {
+      setPartnerOrgId('');
+      setInvitedEmail('');
+      return;
+    }
+    const preset = DEMO_PARTNER_PRESETS.find((p) => p.id === value);
+    if (preset) {
+      setPartnerOrgId(preset.id);
+      setPartnerRole(preset.role);
+      setInvitedEmail(preset.email);
+    }
+  };
 
   const handleInvite = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -104,6 +152,7 @@ export function OneShipPartnersTab({
       toast.success(
         `Invited ${json.data?.partnerOrgName || trimmedOrgId} as ${formatPartnerRole(partnerRole)}`,
       );
+      setSelectedPreset(CUSTOM_ORG_PRESET);
       setPartnerOrgId('');
       setInvitedEmail('');
       onPartnerInvited?.();
@@ -134,60 +183,90 @@ export function OneShipPartnersTab({
             </CardTitle>
           </CardHeader>
           <CardContent>
-            <form onSubmit={handleInvite} className="grid gap-4 sm:grid-cols-12 sm:items-end">
-              <div className="space-y-1.5 sm:col-span-4">
-                <Label htmlFor="oneship-partner-org-id">Partner Organization ID (UUID) *</Label>
-                <Input
-                  id="oneship-partner-org-id"
-                  placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
-                  value={partnerOrgId}
-                  onChange={(e) => setPartnerOrgId(e.target.value)}
-                  className="font-mono text-xs"
-                />
+            <form onSubmit={handleInvite} className="space-y-4">
+              <div className="grid gap-4 sm:grid-cols-12 sm:items-end">
+                <div className="space-y-1.5 sm:col-span-4">
+                  <Label htmlFor="oneship-partner-preset">Partner Organization *</Label>
+                  <Select value={selectedPreset} onValueChange={handlePresetChange}>
+                    <SelectTrigger id="oneship-partner-preset">
+                      <SelectValue placeholder="Choose demo partner or Custom Org ID" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {DEMO_PARTNER_PRESETS.map((preset) => {
+                        const existingStatus = partnerStatusByOrgId.get(preset.id);
+                        return (
+                          <SelectItem key={preset.id} value={preset.id}>
+                            {preset.name}
+                            {existingStatus ? ` (${existingStatus})` : ''}
+                          </SelectItem>
+                        );
+                      })}
+                      <SelectItem value={CUSTOM_ORG_PRESET}>Custom Org ID (UUID)</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className="space-y-1.5 sm:col-span-3">
+                  <Label htmlFor="oneship-partner-role">Partner Role</Label>
+                  <Select
+                    value={partnerRole}
+                    onValueChange={(v) => setPartnerRole(v as OneShipPartnerRole)}
+                  >
+                    <SelectTrigger id="oneship-partner-role">
+                      <SelectValue placeholder="Select role" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      {ONESHIP_PARTNER_ROLE_OPTIONS.map((opt) => (
+                        <SelectItem key={opt.value} value={opt.value}>
+                          {opt.label}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className="space-y-1.5 sm:col-span-3">
+                  <Label htmlFor="oneship-partner-email">Contact Email (optional)</Label>
+                  <Input
+                    id="oneship-partner-email"
+                    type="email"
+                    placeholder="partner@company.com"
+                    value={invitedEmail}
+                    onChange={(e) => setInvitedEmail(e.target.value)}
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <Button type="submit" disabled={submitting || !partnerOrgId.trim()} className="w-full">
+                    {submitting ? (
+                      <>
+                        <Loader2 className="h-4 w-4 animate-spin" />
+                        Inviting...
+                      </>
+                    ) : (
+                      <>
+                        <UserPlus className="h-4 w-4" />
+                        Invite
+                      </>
+                    )}
+                  </Button>
+                </div>
               </div>
-              <div className="space-y-1.5 sm:col-span-3">
-                <Label htmlFor="oneship-partner-role">Partner Role</Label>
-                <Select
-                  value={partnerRole}
-                  onValueChange={(v) => setPartnerRole(v as OneShipPartnerRole)}
-                >
-                  <SelectTrigger id="oneship-partner-role">
-                    <SelectValue placeholder="Select role" />
-                  </SelectTrigger>
-                  <SelectContent>
-                    {ONESHIP_PARTNER_ROLE_OPTIONS.map((opt) => (
-                      <SelectItem key={opt.value} value={opt.value}>
-                        {opt.label}
-                      </SelectItem>
-                    ))}
-                  </SelectContent>
-                </Select>
-              </div>
-              <div className="space-y-1.5 sm:col-span-3">
-                <Label htmlFor="oneship-partner-email">Contact Email (optional)</Label>
-                <Input
-                  id="oneship-partner-email"
-                  type="email"
-                  placeholder="partner@company.com"
-                  value={invitedEmail}
-                  onChange={(e) => setInvitedEmail(e.target.value)}
-                />
-              </div>
-              <div className="sm:col-span-2">
-                <Button type="submit" disabled={submitting || !partnerOrgId.trim()} className="w-full">
-                  {submitting ? (
-                    <>
-                      <Loader2 className="h-4 w-4 animate-spin" />
-                      Inviting...
-                    </>
-                  ) : (
-                    <>
-                      <UserPlus className="h-4 w-4" />
-                      Invite
-                    </>
-                  )}
-                </Button>
-              </div>
+
+              {selectedPreset === CUSTOM_ORG_PRESET ? (
+                <div className="space-y-1.5">
+                  <Label htmlFor="oneship-partner-org-id">Partner Organization ID (UUID) *</Label>
+                  <Input
+                    id="oneship-partner-org-id"
+                    placeholder="xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx"
+                    value={partnerOrgId}
+                    onChange={(e) => setPartnerOrgId(e.target.value)}
+                    className="font-mono text-xs"
+                  />
+                </div>
+              ) : (
+                <div className="flex flex-wrap items-center gap-2 rounded-md border border-border bg-muted/30 px-3 py-1.5 text-xs text-muted-foreground">
+                  <span>Selected Org ID:</span>
+                  <span className="font-mono text-foreground">{partnerOrgId}</span>
+                </div>
+              )}
             </form>
           </CardContent>
         </Card>

@@ -59,6 +59,8 @@ export interface OneShipProcessingJob {
   status: 'QUEUED' | 'PROCESSING' | 'COMPLETED' | 'NEEDS_REVIEW' | 'FAILED' | string;
   attempts?: number;
   errorMessage?: string | null;
+  startedAt?: string | null;
+  completedAt?: string | null;
   createdAt?: string;
   updatedAt?: string;
 }
