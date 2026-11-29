@@ -1,5 +1,5 @@
 import { FastifyInstance } from 'fastify';
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID, timingSafeEqual } from 'crypto';
 import path from 'path';
 import type { Prisma } from '@prisma/client';
 import { container } from '../di/container.js';
@@ -30,6 +30,18 @@ const ALLOWED_MIME_TYPES = new Set<string>([
   'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
   'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
 ]);
+
+const DOCUMENT_SHA256_REGEX = /\bsha256:([a-f0-9]{64})\b/i;
+
+export function computeSha256Hex(buf: Buffer): string {
+  return createHash('sha256').update(buf).digest('hex');
+}
+
+export function extractDocumentSha256(description?: string | null): string | null {
+  if (!description) return null;
+  const match = description.match(DOCUMENT_SHA256_REGEX);
+  return match ? match[1].toLowerCase() : null;
+}
 
 export function sanitizeFileName(rawName: string | undefined): string {
   const base = path.basename((rawName || '').trim());
@@ -168,6 +180,7 @@ export async function oneshipDocumentRoutes(server: FastifyInstance) {
     }
 
     const safeFileName = sanitizeFileName(filePart.filename);
+    const sha256 = computeSha256Hex(fileBuffer);
     const storageKey = `files/${randomUUID()}`;
 
     const retentionExpiresAt = new Date();
@@ -177,6 +190,7 @@ export async function oneshipDocumentRoutes(server: FastifyInstance) {
     await storageProvider.store(storageKey, fileBuffer, {
       'content-type': mimeType,
       'original-filename': safeFileName,
+      'sha256': sha256,
     });
 
     const uploadedBy = req.user?.sub ?? null;
@@ -194,7 +208,7 @@ export async function oneshipDocumentRoutes(server: FastifyInstance) {
           storageKey,
           storageBackend,
           uploadedBy: uploadedBy ?? undefined,
-          description: `OneShip ${documentType}`,
+          description: `OneShip ${documentType} | sha256:${sha256}`,
           retentionExpiresAt,
         },
       });
@@ -346,7 +360,10 @@ export async function oneshipDocumentRoutes(server: FastifyInstance) {
     reply.code(201);
     return {
       data: {
-        documentVersion,
+        documentVersion: {
+          ...documentVersion,
+          sha256,
+        },
         job,
       },
       error: null,
@@ -409,6 +426,7 @@ export async function oneshipDocumentRoutes(server: FastifyInstance) {
       const extractionResult = latestJob?.extractionResult ?? extractionResults[0] ?? null;
       return {
         ...version,
+        sha256: extractDocumentSha256(version.attachment?.description),
         job: latestJob,
         extractionResult,
       };
@@ -664,6 +682,41 @@ export async function oneshipDocumentRoutes(server: FastifyInstance) {
     const safeFileName = sanitizeFileName(docVersion.attachment.fileName);
     const contentType = docVersion.attachment.mimeType || 'application/octet-stream';
 
+    // SHA-256 digital document integrity verification
+    const actualSha256 = computeSha256Hex(fileBuffer);
+    const expectedSha256 = extractDocumentSha256(docVersion.attachment.description);
+    if (expectedSha256) {
+      const actualBuf = Buffer.from(actualSha256, 'utf8');
+      const expectedBuf = Buffer.from(expectedSha256, 'utf8');
+      const matches = actualBuf.length === expectedBuf.length && timingSafeEqual(actualBuf, expectedBuf);
+      if (!matches) {
+        await server.prisma.auditLog.create({
+          data: {
+            orgId: access.ownerOrgId,
+            entityType: 'document_version',
+            entityId: docVersionId,
+            action: 'document.integrity_failed',
+            description: `Document integrity verification failed for ${docVersion.documentType} v${docVersion.version} (${safeFileName})`,
+            userId: actorId,
+            changes: {
+              shipmentId: docVersion.shipmentId,
+              documentType: docVersion.documentType,
+              version: docVersion.version,
+              fileName: safeFileName,
+              expectedSha256,
+              actualSha256,
+              downloadedByOrgId: callerOrgId,
+            } as Prisma.InputJsonValue,
+          },
+        });
+        reply.code(500);
+        return {
+          data: null,
+          error: 'Document integrity verification failed (SHA-256 mismatch)',
+        };
+      }
+    }
+
     await server.prisma.auditLog.create({
       data: {
         orgId: access.ownerOrgId,
@@ -677,6 +730,7 @@ export async function oneshipDocumentRoutes(server: FastifyInstance) {
           documentType: docVersion.documentType,
           version: docVersion.version,
           fileName: safeFileName,
+          sha256: actualSha256,
           downloadedByOrgId: callerOrgId,
         } as Prisma.InputJsonValue,
       },
@@ -686,6 +740,7 @@ export async function oneshipDocumentRoutes(server: FastifyInstance) {
       .header('Content-Disposition', `attachment; filename="${safeFileName}"`)
       .header('Content-Type', contentType)
       .header('X-Content-Type-Options', 'nosniff')
+      .header('X-Document-SHA256', actualSha256)
       .header('Cache-Control', 'private, no-store');
 
     return reply.send(fileBuffer);

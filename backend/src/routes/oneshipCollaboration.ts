@@ -9,6 +9,49 @@ import {
 } from '../services/docIntelligence/shipmentAccess.js';
 import { runShipmentComparison } from '../services/docIntelligence/DiscrepancyOrchestrator.js';
 import { assessShipmentReadiness } from '../services/docIntelligence/ReadinessEngine.js';
+import { extractDocumentSha256 } from './oneshipDocuments.js';
+
+const LOGISTICS_V1_DIFF_FIELDS = [
+  'documentNumber',
+  'shipmentReference',
+  'exporter',
+  'consignee',
+  'notifyParty',
+  'cargoDescription',
+  'quantity',
+  'unit',
+  'grossWeight',
+  'netWeight',
+  'currency',
+  'declaredValue',
+  'countryOfOrigin',
+  'destination',
+  'dates',
+] as const;
+
+function readExtractedField(
+  fields: Record<string, unknown>,
+  fieldName: string,
+): { value: unknown; snippet: string | null } {
+  const raw = fields[fieldName];
+  if (raw && typeof raw === 'object' && 'value' in raw) {
+    const obj = raw as { value?: unknown; sourceSnippet?: unknown };
+    return {
+      value: obj.value ?? null,
+      snippet: typeof obj.sourceSnippet === 'string' ? obj.sourceSnippet : null,
+    };
+  }
+  return {
+    value: raw ?? null,
+    snippet: null,
+  };
+}
+
+function isEmptyDiffValue(value: unknown): boolean {
+  if (value === null || value === undefined) return true;
+  if (typeof value === 'string' && value.trim() === '') return true;
+  return false;
+}
 
 export async function oneshipCollaborationRoutes(server: FastifyInstance) {
   // 1. GET /api/v1/oneship/shipments
@@ -914,7 +957,7 @@ export async function oneshipCollaborationRoutes(server: FastifyInstance) {
         where: { orgId: access.ownerOrgId, shipmentId },
         include: {
           attachment: {
-            select: { fileName: true, mimeType: true, fileSize: true },
+            select: { fileName: true, mimeType: true, fileSize: true, description: true },
           },
           extractionResults: {
             orderBy: { createdAt: 'desc' },
@@ -989,6 +1032,7 @@ export async function oneshipCollaborationRoutes(server: FastifyInstance) {
         uploadedByOrgId: doc.uploadedByOrgId,
         uploadedBy: doc.uploadedBy,
         createdAt: doc.createdAt,
+        sha256: extractDocumentSha256(doc.attachment?.description),
         attachment: doc.attachment
           ? {
               fileName: doc.attachment.fileName,
@@ -1464,5 +1508,534 @@ export async function oneshipCollaborationRoutes(server: FastifyInstance) {
     });
 
     return { data: notifications, error: null };
+  });
+
+  // 17. GET /api/v1/oneship/shipments/:shipmentId/documents/:documentGroupId/diff
+  server.get('/api/v1/oneship/shipments/:shipmentId/documents/:documentGroupId/diff', {
+    schema: {
+      description: 'Compare extracted logistics-v1 fields between two versions of a document group.',
+      tags: ['OneShip Collaboration'],
+      params: {
+        type: 'object',
+        required: ['shipmentId', 'documentGroupId'],
+        properties: {
+          shipmentId: { type: 'string', format: 'uuid' },
+          documentGroupId: { type: 'string', minLength: 1, maxLength: 128 },
+        },
+      },
+      querystring: {
+        type: 'object',
+        properties: {
+          fromVersion: { type: 'integer', minimum: 1 },
+          toVersion: { type: 'integer', minimum: 1 },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    const callerOrgId = req.orgId!;
+    const { shipmentId, documentGroupId } = req.params as {
+      shipmentId: string;
+      documentGroupId: string;
+    };
+    const query = (req.query ?? {}) as {
+      fromVersion?: number | string;
+      toVersion?: number | string;
+    };
+
+    let access: ShipmentAccessResult;
+    try {
+      access = await assertShipmentAccess(server.prisma, {
+        shipmentId,
+        callerOrgId,
+        action: 'read',
+      });
+    } catch (err) {
+      if (err instanceof ShipmentAccessError) {
+        reply.code(err.statusCode);
+        return { data: null, error: err.message };
+      }
+      throw err;
+    }
+
+    const versions = await server.prisma.documentVersion.findMany({
+      where: {
+        orgId: access.ownerOrgId,
+        shipmentId,
+        documentGroupId,
+      },
+      include: {
+        attachment: {
+          select: { fileName: true, description: true },
+        },
+        extractionResults: {
+          orderBy: { createdAt: 'desc' },
+          take: 1,
+          select: { id: true, fields: true, verificationStatus: true },
+        },
+      },
+      orderBy: [{ version: 'asc' }],
+    });
+
+    if (versions.length < 2) {
+      reply.code(400);
+      return {
+        data: null,
+        error: 'At least 2 document versions are required to compute a version diff',
+      };
+    }
+
+    const parsedFrom = query.fromVersion !== undefined ? Number(query.fromVersion) : undefined;
+    const parsedTo = query.toVersion !== undefined ? Number(query.toVersion) : undefined;
+
+    const fromDoc =
+      parsedFrom !== undefined
+        ? versions.find((v) => v.version === parsedFrom)
+        : versions[versions.length - 2];
+    const toDoc =
+      parsedTo !== undefined
+        ? versions.find((v) => v.version === parsedTo)
+        : versions[versions.length - 1];
+
+    if (!fromDoc || !toDoc) {
+      reply.code(404);
+      return {
+        data: null,
+        error: 'Requested document version not found in document group',
+      };
+    }
+
+    const fromFields = ((fromDoc.extractionResults?.[0]?.fields ?? {}) as Record<string, unknown>);
+    const toFields = ((toDoc.extractionResults?.[0]?.fields ?? {}) as Record<string, unknown>);
+
+    const changes = LOGISTICS_V1_DIFF_FIELDS.map((fieldName) => {
+      const prev = readExtractedField(fromFields, fieldName);
+      const curr = readExtractedField(toFields, fieldName);
+      const prevEmpty = isEmptyDiffValue(prev.value);
+      const currEmpty = isEmptyDiffValue(curr.value);
+
+      let changeType: 'CHANGED' | 'ADDED' | 'REMOVED' | 'UNCHANGED';
+      if (prevEmpty && currEmpty) {
+        changeType = 'UNCHANGED';
+      } else if (prevEmpty && !currEmpty) {
+        changeType = 'ADDED';
+      } else if (!prevEmpty && currEmpty) {
+        changeType = 'REMOVED';
+      } else if (JSON.stringify(prev.value) === JSON.stringify(curr.value)) {
+        changeType = 'UNCHANGED';
+      } else {
+        changeType = 'CHANGED';
+      }
+
+      return {
+        fieldName,
+        previousValue: prev.value,
+        currentValue: curr.value,
+        changeType,
+        previousSnippet: prev.snippet,
+        currentSnippet: curr.snippet,
+      };
+    });
+
+    const changedCount = changes.filter((c) => c.changeType !== 'UNCHANGED').length;
+
+    const shipmentDiscrepancies = await server.prisma.documentDiscrepancy.findMany({
+      where: { orgId: access.ownerOrgId, shipmentId },
+      orderBy: [{ createdAt: 'desc' }],
+    });
+
+    const relevantDiscrepancies = shipmentDiscrepancies.filter((d) => {
+      const docIds = Array.isArray(d.documentIds) ? d.documentIds : [];
+      return docIds.includes(fromDoc.id) || docIds.includes(toDoc.id);
+    });
+
+    const resolvedDiscrepancies = relevantDiscrepancies.filter(
+      (d) => d.reviewStatus === 'CORRECTED' || d.reviewStatus === 'DISMISSED',
+    );
+    const openDiscrepancies = relevantDiscrepancies.filter(
+      (d) => d.reviewStatus === 'OPEN' || d.reviewStatus === 'ACKNOWLEDGED',
+    );
+
+    return {
+      data: {
+        documentGroupId,
+        documentType: toDoc.documentType,
+        fromVersion: {
+          id: fromDoc.id,
+          version: fromDoc.version,
+          fileName: fromDoc.attachment?.fileName ?? null,
+          sha256: extractDocumentSha256(fromDoc.attachment?.description),
+        },
+        toVersion: {
+          id: toDoc.id,
+          version: toDoc.version,
+          fileName: toDoc.attachment?.fileName ?? null,
+          sha256: extractDocumentSha256(toDoc.attachment?.description),
+        },
+        changedCount,
+        changes,
+        resolvedDiscrepancies,
+        openDiscrepancies,
+      },
+      error: null,
+    };
+  });
+
+  // 18. GET /api/v1/oneship/discrepancies/:discrepancyId/comments
+  server.get('/api/v1/oneship/discrepancies/:discrepancyId/comments', {
+    schema: {
+      description: 'List discussion comments on a cross-document discrepancy.',
+      tags: ['OneShip Collaboration'],
+      params: {
+        type: 'object',
+        required: ['discrepancyId'],
+        properties: {
+          discrepancyId: { type: 'string', format: 'uuid' },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    const callerOrgId = req.orgId!;
+    const { discrepancyId } = req.params as { discrepancyId: string };
+
+    const discrepancy = await server.prisma.documentDiscrepancy.findFirst({
+      where: {
+        id: discrepancyId,
+        OR: [
+          { orgId: callerOrgId },
+          { shipment: { partners: { some: { partnerOrgId: callerOrgId, status: 'ACCEPTED' } } } },
+        ],
+      },
+    });
+
+    if (!discrepancy) {
+      reply.code(404);
+      return { data: null, error: 'Discrepancy not found' };
+    }
+
+    let access: ShipmentAccessResult;
+    try {
+      access = await assertShipmentAccess(server.prisma, {
+        shipmentId: discrepancy.shipmentId,
+        callerOrgId,
+        action: 'read',
+      });
+    } catch (err) {
+      if (err instanceof ShipmentAccessError) {
+        reply.code(err.statusCode);
+        return { data: null, error: err.message };
+      }
+      throw err;
+    }
+
+    const comments = await server.prisma.comment.findMany({
+      where: {
+        orgId: access.ownerOrgId,
+        entityType: 'document_discrepancy',
+        entityId: discrepancyId,
+        deletedAt: null,
+      },
+      orderBy: [{ createdAt: 'asc' }],
+    });
+
+    return { data: comments, error: null };
+  });
+
+  // 19. POST /api/v1/oneship/discrepancies/:discrepancyId/comments
+  server.post('/api/v1/oneship/discrepancies/:discrepancyId/comments', {
+    schema: {
+      description: 'Add a discussion comment to a cross-document discrepancy.',
+      tags: ['OneShip Collaboration'],
+      params: {
+        type: 'object',
+        required: ['discrepancyId'],
+        properties: {
+          discrepancyId: { type: 'string', format: 'uuid' },
+        },
+      },
+      body: {
+        type: 'object',
+        required: ['body'],
+        additionalProperties: false,
+        properties: {
+          body: { type: 'string' },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    const callerOrgId = req.orgId!;
+    const actorId = req.user?.sub ?? null;
+    const actorEmail = req.user?.email ?? 'Unknown User';
+    const { discrepancyId } = req.params as { discrepancyId: string };
+    const { body } = (req.body ?? {}) as { body?: string };
+
+    const trimmedBody = typeof body === 'string' ? body.trim() : '';
+    if (trimmedBody.length < 1 || trimmedBody.length > 2000) {
+      reply.code(400);
+      return {
+        data: null,
+        error: 'Comment body is required and must be between 1 and 2000 characters',
+      };
+    }
+
+    const discrepancy = await server.prisma.documentDiscrepancy.findFirst({
+      where: {
+        id: discrepancyId,
+        OR: [
+          { orgId: callerOrgId },
+          { shipment: { partners: { some: { partnerOrgId: callerOrgId, status: 'ACCEPTED' } } } },
+        ],
+      },
+    });
+
+    if (!discrepancy) {
+      reply.code(404);
+      return { data: null, error: 'Discrepancy not found' };
+    }
+
+    let access: ShipmentAccessResult;
+    try {
+      access = await assertShipmentAccess(server.prisma, {
+        shipmentId: discrepancy.shipmentId,
+        callerOrgId,
+        action: 'read',
+      });
+    } catch (err) {
+      if (err instanceof ShipmentAccessError) {
+        reply.code(err.statusCode);
+        return { data: null, error: err.message };
+      }
+      throw err;
+    }
+
+    const now = new Date();
+    const comment = await server.prisma.$transaction(async (tx) => {
+      const created = await tx.comment.create({
+        data: {
+          orgId: access.ownerOrgId,
+          entityType: 'document_discrepancy',
+          entityId: discrepancyId,
+          authorId: actorId,
+          authorName: actorEmail,
+          authorType: 'user',
+          body: trimmedBody,
+          visibleToCustomer: true,
+        },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          orgId: access.ownerOrgId,
+          entityType: 'document_discrepancy',
+          entityId: discrepancyId,
+          action: 'discrepancy.comment_added',
+          description: `Comment added on discrepancy for ${discrepancy.fieldName}`,
+          userId: actorId,
+          userName: actorEmail,
+          changes: {
+            shipmentId: discrepancy.shipmentId,
+            commentId: created.id,
+            fieldName: discrepancy.fieldName,
+            authorOrgId: callerOrgId,
+          } as Prisma.InputJsonValue,
+        },
+      });
+
+      await tx.shipmentEvent.create({
+        data: {
+          shipmentId: discrepancy.shipmentId,
+          eventType: 'oneship.discrepancy_comment_added',
+          description: `${actorEmail} commented on ${discrepancy.fieldName} discrepancy`,
+          source: 'user',
+          eventTime: now,
+          rawPayload: {
+            discrepancyId,
+            commentId: created.id,
+            fieldName: discrepancy.fieldName,
+            authorId: actorId,
+            authorName: actorEmail,
+            authorOrgId: callerOrgId,
+          } as Prisma.InputJsonValue,
+        },
+      });
+
+      return created;
+    });
+
+    reply.code(201);
+    return { data: comment, error: null };
+  });
+
+  // 20. GET /api/v1/oneship/security/overview
+  server.get('/api/v1/oneship/security/overview', {
+    schema: {
+      description: 'Security & Audit Centre overview scoped strictly to the caller organization.',
+      tags: ['OneShip Collaboration'],
+      querystring: {
+        type: 'object',
+        properties: {
+          action: { type: 'string', maxLength: 120 },
+          entityType: { type: 'string', maxLength: 120 },
+        },
+      },
+    },
+  }, async (req) => {
+    const callerOrgId = req.orgId!;
+    const query = (req.query ?? {}) as {
+      action?: string;
+      entityType?: string;
+    };
+
+    const actionFilter = query.action?.trim() || undefined;
+    const entityTypeFilter = query.entityType?.trim() || undefined;
+
+    const auditWhere: Prisma.AuditLogWhereInput = {
+      orgId: callerOrgId,
+      ...(actionFilter ? { action: actionFilter } : {}),
+      ...(entityTypeFilter ? { entityType: entityTypeFilter } : {}),
+    };
+
+    const [
+      allOrgAuditLogs,
+      recentAuditLogs,
+      integrationEvents,
+      apiKeys,
+      partnerRows,
+      documentVersions,
+    ] = await Promise.all([
+      server.prisma.auditLog.findMany({
+        where: { orgId: callerOrgId },
+        select: { id: true, action: true, entityType: true },
+        orderBy: { createdAt: 'desc' },
+      }),
+      server.prisma.auditLog.findMany({
+        where: auditWhere,
+        select: {
+          id: true,
+          orgId: true,
+          entityType: true,
+          entityId: true,
+          action: true,
+          description: true,
+          changes: true,
+          userId: true,
+          userName: true,
+          ipAddress: true,
+          createdAt: true,
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 50,
+      }),
+      server.prisma.integrationEvent.findMany({
+        where: { orgId: callerOrgId },
+        select: {
+          id: true,
+          source: true,
+          externalShipmentId: true,
+          shipmentId: true,
+          eventType: true,
+          status: true,
+          errorMessage: true,
+          receivedAt: true,
+        },
+        orderBy: { receivedAt: 'desc' },
+        take: 200,
+      }),
+      server.prisma.apiKey.findMany({
+        where: { orgId: callerOrgId },
+        select: {
+          id: true,
+          name: true,
+          keyPrefix: true,
+          active: true,
+          lastUsedAt: true,
+          createdAt: true,
+        },
+        orderBy: { createdAt: 'desc' },
+      }),
+      server.prisma.shipmentPartner.findMany({
+        where: { orgId: callerOrgId },
+        include: {
+          shipment: {
+            select: { id: true, reference: true },
+          },
+        },
+        orderBy: { createdAt: 'desc' },
+        take: 50,
+      }),
+      server.prisma.documentVersion.findMany({
+        where: { orgId: callerOrgId },
+        select: {
+          id: true,
+          approvalStatus: true,
+          isLatest: true,
+        },
+      }),
+    ]);
+
+    const partnerOrgIds = Array.from(new Set(partnerRows.map((p) => p.partnerOrgId)));
+    const partnerOrgs = partnerOrgIds.length
+      ? await server.prisma.organization.findMany({
+          where: { id: { in: partnerOrgIds } },
+          select: { id: true, name: true },
+        })
+      : [];
+    const orgNameById = new Map(partnerOrgs.map((o) => [o.id, o.name]));
+
+    const totalAuditEvents = allOrgAuditLogs.length;
+    const documentDownloads = allOrgAuditLogs.filter((a) => a.action === 'document.downloaded').length;
+    const partnerChanges = allOrgAuditLogs.filter(
+      (a) => a.entityType === 'shipment_partner' || a.action.includes('partner'),
+    ).length;
+    const integrityFailures = allOrgAuditLogs.filter(
+      (a) => a.action === 'document.integrity_failed',
+    ).length;
+
+    const rejectedEvents = integrationEvents.filter((e) => e.status.startsWith('REJECTED'));
+    const rejectedWebhooks = rejectedEvents.length;
+    const processedWebhooks = integrationEvents.filter((e) => e.status === 'PROCESSED').length;
+    const recentRejectedWebhooks = rejectedEvents.slice(0, 20);
+
+    const activeApiKeys = apiKeys.filter((k) => k.active).length;
+    const revokedApiKeys = apiKeys.filter((k) => !k.active).length;
+
+    const verifiedDocuments = documentVersions.filter((d) => d.approvalStatus === 'APPROVED').length;
+    const unverifiedDocuments = documentVersions.filter((d) => d.approvalStatus !== 'APPROVED').length;
+
+    const partnerGrants = partnerRows.map((p) => ({
+      id: p.id,
+      shipmentId: p.shipmentId,
+      shipmentReference: p.shipment?.reference ?? null,
+      partnerOrgId: p.partnerOrgId,
+      partnerOrgName: orgNameById.get(p.partnerOrgId) ?? null,
+      partnerRole: p.partnerRole,
+      status: p.status,
+      invitedEmail: p.invitedEmail,
+      acceptedAt: p.acceptedAt,
+      createdAt: p.createdAt,
+    }));
+
+    const status: 'HEALTHY' | 'ATTENTION' =
+      rejectedWebhooks > 0 || integrityFailures > 0 ? 'ATTENTION' : 'HEALTHY';
+
+    return {
+      data: {
+        status,
+        summary: {
+          totalAuditEvents,
+          documentDownloads,
+          partnerChanges,
+          rejectedWebhooks,
+          processedWebhooks,
+          activeApiKeys,
+          revokedApiKeys,
+          verifiedDocuments,
+          unverifiedDocuments,
+        },
+        recentAuditLogs,
+        recentRejectedWebhooks,
+        partnerGrants,
+      },
+      error: null,
+    };
   });
 }

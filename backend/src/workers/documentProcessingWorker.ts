@@ -75,6 +75,59 @@ export function createDocumentProcessingWorker(
       return;
     }
 
+    // Security recheck: if uploaded by a partner org, verify partner access is still ACCEPTED before processing
+    if (
+      job.documentVersion.uploadedByOrgId &&
+      job.documentVersion.uploadedByOrgId !== job.orgId
+    ) {
+      const activePartner = await prisma.shipmentPartner.findFirst({
+        where: {
+          orgId: job.orgId,
+          shipmentId: job.shipmentId,
+          partnerOrgId: job.documentVersion.uploadedByOrgId,
+          status: 'ACCEPTED',
+        },
+        select: { id: true },
+      });
+
+      if (!activePartner) {
+        const errorMessage = 'Uploading organization access was revoked before processing';
+        await prisma.documentProcessingJob.updateMany({
+          where: { id: job.id, orgId },
+          data: {
+            status: 'FAILED',
+            errorCode: 'ACCESS_REVOKED',
+            errorMessage,
+            completedAt: new Date(),
+          },
+        });
+
+        if (prisma.auditLog) {
+          await prisma.auditLog.create({
+            data: {
+              orgId,
+              entityType: 'document_processing_job',
+              entityId: job.id,
+              action: 'document.processing_aborted_access_revoked',
+              description: `Aborted extraction for ${job.documentVersion.documentType} v${job.documentVersion.version}: uploading org ${job.documentVersion.uploadedByOrgId} access revoked`,
+              userId: job.documentVersion.uploadedBy ?? null,
+              changes: {
+                shipmentId: job.shipmentId,
+                documentVersionId: job.documentVersionId,
+                uploadedByOrgId: job.documentVersion.uploadedByOrgId,
+                errorCode: 'ACCESS_REVOKED',
+              } as Prisma.InputJsonValue,
+            },
+          });
+        }
+
+        console.warn(
+          `[DocumentProcessingWorker] Aborted jobId=${job.id}: uploading org ${job.documentVersion.uploadedByOrgId} no longer has ACCEPTED access to shipment ${job.shipmentId}`,
+        );
+        return;
+      }
+    }
+
     const nextAttempts = job.attempts + 1;
     await prisma.documentProcessingJob.updateMany({
       where: { id: job.id, orgId },

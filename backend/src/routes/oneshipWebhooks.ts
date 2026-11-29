@@ -1,4 +1,4 @@
-import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import type { Prisma } from '@prisma/client';
 import { z } from 'zod';
@@ -17,6 +17,72 @@ const ALLOWED_WEBHOOK_EVENT_SET = new Set<string>(ALLOWED_WEBHOOK_EVENTS);
 
 const SOURCE_LABEL = 'Simulated transporter system';
 const DEFAULT_WEBHOOK_REPLAY_WINDOW_HOURS = 72;
+const DEFAULT_WEBHOOK_RATE_LIMIT_PER_MIN = 60;
+const RATE_LIMIT_WINDOW_MS = 60_000;
+
+const webhookRateLimitBuckets = new Map<string, number[]>();
+
+export function getWebhookRateLimitPerMin(): number {
+  const raw = process.env.ONESHIP_WEBHOOK_RATE_LIMIT_PER_MIN;
+  if (raw !== undefined && raw.trim() !== '') {
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed) && parsed >= 0) {
+      return Math.floor(parsed);
+    }
+  }
+  return DEFAULT_WEBHOOK_RATE_LIMIT_PER_MIN;
+}
+
+export function resetWebhookRateLimitStore(): void {
+  webhookRateLimitBuckets.clear();
+}
+
+function checkAndRecordWebhookRateLimit(apiKeyId: string, nowMs: number = Date.now()): boolean {
+  const limit = getWebhookRateLimitPerMin();
+  if (limit <= 0) {
+    return true;
+  }
+  const cutoff = nowMs - RATE_LIMIT_WINDOW_MS;
+  const existing = webhookRateLimitBuckets.get(apiKeyId) ?? [];
+  const active = existing.filter((ts) => ts > cutoff);
+  if (active.length >= limit) {
+    webhookRateLimitBuckets.set(apiKeyId, active);
+    return false;
+  }
+  active.push(nowMs);
+  webhookRateLimitBuckets.set(apiKeyId, active);
+  return true;
+}
+
+export function computeWebhookHmacSignature(rawBody: string, secret: string): string {
+  const digest = createHmac('sha256', secret).update(rawBody).digest('hex');
+  return `sha256=${digest}`;
+}
+
+export function verifyWebhookHmacSignature(
+  rawBody: string,
+  signatureHeader: string,
+  secret: string,
+): boolean {
+  if (!secret || !signatureHeader) {
+    return false;
+  }
+  const trimmed = signatureHeader.trim();
+  if (!trimmed.toLowerCase().startsWith('sha256=')) {
+    return false;
+  }
+  const providedHex = trimmed.slice('sha256='.length).trim().toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(providedHex)) {
+    return false;
+  }
+  const expectedHex = createHmac('sha256', secret).update(rawBody).digest('hex');
+  const providedBuf = Buffer.from(providedHex, 'utf8');
+  const expectedBuf = Buffer.from(expectedHex, 'utf8');
+  if (providedBuf.length !== expectedBuf.length) {
+    return false;
+  }
+  return timingSafeEqual(providedBuf, expectedBuf);
+}
 
 export function getWebhookReplayWindowHours(): number {
   const raw = process.env.ONESHIP_WEBHOOK_REPLAY_WINDOW_HOURS;
@@ -65,9 +131,10 @@ export function buildWebhookIdempotencyKey(
     .digest('hex');
 }
 
-function extractApiKeyHeader(headers: Record<string, unknown>): string | null {
+function extractHeaderValue(headers: Record<string, unknown>, targetName: string): string | null {
+  const lowerTarget = targetName.toLowerCase();
   for (const [key, value] of Object.entries(headers)) {
-    if (key.toLowerCase() === 'x-api-key') {
+    if (key.toLowerCase() === lowerTarget) {
       if (typeof value === 'string') {
         const trimmed = value.trim();
         return trimmed.length > 0 ? trimmed : null;
@@ -79,6 +146,14 @@ function extractApiKeyHeader(headers: Record<string, unknown>): string | null {
     }
   }
   return null;
+}
+
+function extractApiKeyHeader(headers: Record<string, unknown>): string | null {
+  return extractHeaderValue(headers, 'x-api-key');
+}
+
+function extractWebhookSignatureHeader(headers: Record<string, unknown>): string | null {
+  return extractHeaderValue(headers, 'x-webhook-signature');
 }
 
 function safeJsonPayload(body: unknown): Prisma.InputJsonValue {
@@ -94,6 +169,25 @@ function safeJsonPayload(body: unknown): Prisma.InputJsonValue {
  * Registered outside the JWT scope in registerTmsPublicRoutes.
  */
 export async function oneshipWebhookPublicRoutes(server: FastifyInstance): Promise<void> {
+  // Capture exact raw JSON body for HMAC-SHA256 verification within this encapsulated plugin
+  server.addContentTypeParser(
+    'application/json',
+    { parseAs: 'string' },
+    (req, body, done) => {
+      const rawStr = typeof body === 'string' ? body : body.toString('utf8');
+      (req as unknown as { rawWebhookBody?: string }).rawWebhookBody = rawStr;
+      if (rawStr.trim() === '') {
+        done(null, {});
+        return;
+      }
+      try {
+        done(null, JSON.parse(rawStr));
+      } catch (err) {
+        done(err as Error, undefined);
+      }
+    },
+  );
+
   server.post(
     '/api/v1/oneship/webhooks/events',
     {
@@ -121,14 +215,81 @@ export async function oneshipWebhookPublicRoutes(server: FastifyInstance): Promi
         return { data: null, error: 'Invalid or missing X-API-Key' };
       }
 
+      const rawBody = req.body;
+      const bodyObj = (rawBody && typeof rawBody === 'object' ? rawBody : {}) as Record<string, unknown>;
+      const fallbackSource =
+        typeof bodyObj.source === 'string' && bodyObj.source.trim().length > 0
+          ? bodyObj.source.trim()
+          : 'unknown';
+      const fallbackExternalId =
+        typeof bodyObj.external_shipment_id === 'string' && bodyObj.external_shipment_id.trim().length > 0
+          ? bodyObj.external_shipment_id.trim()
+          : null;
+      const fallbackEvent =
+        typeof bodyObj.event === 'string' && bodyObj.event.trim().length > 0
+          ? bodyObj.event.trim().toUpperCase()
+          : 'INVALID_PAYLOAD';
+
+      // 1b. Per-API-key sliding-window rate limiter
+      if (!checkAndRecordWebhookRateLimit(apiKey.id)) {
+        const errorMessage = 'Rate limit exceeded';
+        await server.prisma.integrationEvent.create({
+          data: {
+            orgId: apiKey.orgId,
+            apiKeyId: apiKey.id,
+            source: fallbackSource,
+            externalShipmentId: fallbackExternalId,
+            eventType: fallbackEvent === 'INVALID_PAYLOAD' ? 'RATE_LIMITED' : fallbackEvent,
+            idempotencyKey: `err-${randomUUID()}`,
+            rawPayload: safeJsonPayload(rawBody),
+            normalizedPayload: {},
+            status: 'REJECTED_RATE_LIMITED',
+            errorMessage,
+          },
+        });
+        reply.code(429);
+        return { data: null, error: errorMessage };
+      }
+
+      // 1c. HMAC-SHA256 webhook signature verification
+      const hmacSecret = process.env.ONESHIP_WEBHOOK_HMAC_SECRET?.trim() || '';
+      const signatureHeader = extractWebhookSignatureHeader(req.headers as Record<string, unknown>);
+      if (hmacSecret || signatureHeader) {
+        const rawBodyString =
+          (req as unknown as { rawWebhookBody?: string }).rawWebhookBody ??
+          (typeof rawBody === 'string' ? rawBody : JSON.stringify(rawBody ?? {}));
+
+        const signatureValid =
+          Boolean(hmacSecret) &&
+          Boolean(signatureHeader) &&
+          verifyWebhookHmacSignature(rawBodyString, signatureHeader!, hmacSecret);
+
+        if (!signatureValid) {
+          const errorMessage = 'Invalid or missing X-Webhook-Signature';
+          await server.prisma.integrationEvent.create({
+            data: {
+              orgId: apiKey.orgId,
+              apiKeyId: apiKey.id,
+              source: fallbackSource,
+              externalShipmentId: fallbackExternalId,
+              eventType: fallbackEvent === 'INVALID_PAYLOAD' ? 'INVALID_SIGNATURE' : fallbackEvent,
+              idempotencyKey: `err-${randomUUID()}`,
+              rawPayload: safeJsonPayload(rawBody),
+              normalizedPayload: {},
+              status: 'REJECTED_INVALID_SIGNATURE',
+              errorMessage,
+            },
+          });
+          reply.code(401);
+          return { data: null, error: errorMessage };
+        }
+      }
+
       // Record last usage timestamp
       await server.prisma.apiKey.update({
         where: { id: apiKey.id, orgId: apiKey.orgId },
         data: { lastUsedAt: new Date() },
       });
-
-      const rawBody = req.body;
-      const bodyObj = (rawBody && typeof rawBody === 'object' ? rawBody : {}) as Record<string, unknown>;
 
       // 2. Validate payload via Zod
       const parsed = webhookEventPayloadSchema.safeParse(rawBody);
@@ -136,19 +297,6 @@ export async function oneshipWebhookPublicRoutes(server: FastifyInstance): Promi
         const errorMessage = parsed.error.issues
           .map((issue) => `${issue.path.join('.') || 'payload'}: ${issue.message}`)
           .join('; ');
-
-        const fallbackSource =
-          typeof bodyObj.source === 'string' && bodyObj.source.trim().length > 0
-            ? bodyObj.source.trim()
-            : 'unknown';
-        const fallbackExternalId =
-          typeof bodyObj.external_shipment_id === 'string' && bodyObj.external_shipment_id.trim().length > 0
-            ? bodyObj.external_shipment_id.trim()
-            : null;
-        const fallbackEvent =
-          typeof bodyObj.event === 'string' && bodyObj.event.trim().length > 0
-            ? bodyObj.event.trim().toUpperCase()
-            : 'INVALID_PAYLOAD';
 
         await server.prisma.integrationEvent.create({
           data: {

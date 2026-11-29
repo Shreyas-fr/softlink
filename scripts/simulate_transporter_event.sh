@@ -13,13 +13,23 @@ for arg in "$@"; do
 done
 
 PAYLOAD='{"external_shipment_id":"FWD-1024","event":"ARRIVED_AT_PORT","timestamp":"2026-11-29T09:30:00Z","source":"transporter_system"}'
+WEBHOOK_HMAC_SECRET="${WEBHOOK_HMAC_SECRET:-}"
 
 send_event() {
   local label="$1"
   local response
+  local -a extra_headers=()
+
+  if [[ -n "$WEBHOOK_HMAC_SECRET" ]]; then
+    local sig_hex
+    sig_hex="$(printf '%s' "$PAYLOAD" | openssl dgst -sha256 -hmac "$WEBHOOK_HMAC_SECRET" | awk '{print $NF}')"
+    extra_headers+=(-H "X-Webhook-Signature: sha256=${sig_hex}")
+  fi
+
   response="$(curl -sS -w $'\n%{http_code}' -X POST "$ENDPOINT" \
     -H "Content-Type: application/json" \
     -H "X-API-Key: ${API_KEY}" \
+    "${extra_headers[@]}" \
     -d "$PAYLOAD")"
 
   local http_code
