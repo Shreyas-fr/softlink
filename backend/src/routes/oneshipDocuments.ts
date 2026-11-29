@@ -1,6 +1,7 @@
 import { FastifyInstance } from 'fastify';
 import { randomUUID } from 'crypto';
 import path from 'path';
+import type { Prisma } from '@prisma/client';
 import { container } from '../di/container.js';
 import { TOKENS } from '../di/tokens.js';
 import type { IBinaryStorageProvider } from '../storage/IBinaryStorageProvider.js';
@@ -12,6 +13,11 @@ import {
   ONESHIP_DOCUMENT_TYPES,
   type OneShipDocumentType,
 } from '../services/docIntelligence/logisticsSchema.js';
+import {
+  assertShipmentAccess,
+  ShipmentAccessError,
+  type ShipmentAccessResult,
+} from '../services/docIntelligence/shipmentAccess.js';
 
 const MAX_ONESHIP_FILE_SIZE = 15 * 1024 * 1024; // 15 MB
 
@@ -94,18 +100,24 @@ export async function oneshipDocumentRoutes(server: FastifyInstance) {
       },
     },
   }, async (req, reply) => {
-    const orgId = req.orgId!;
+    const callerOrgId = req.orgId!;
     const { shipmentId } = req.params as { shipmentId: string };
 
-    // Verify shipment belongs to caller's org
-    const shipment = await server.prisma.shipment.findFirst({
-      where: { id: shipmentId, orgId },
-      select: { id: true },
-    });
-    if (!shipment) {
-      reply.code(404);
-      return { data: null, error: 'Shipment not found' };
+    let access: ShipmentAccessResult;
+    try {
+      access = await assertShipmentAccess(server.prisma, {
+        shipmentId,
+        callerOrgId,
+        action: 'upload_document',
+      });
+    } catch (err) {
+      if (err instanceof ShipmentAccessError) {
+        reply.code(err.statusCode);
+        return { data: null, error: err.message };
+      }
+      throw err;
     }
+    const ownerOrgId = access.ownerOrgId;
 
     const filePart = await req.file();
     if (!filePart) {
@@ -174,7 +186,7 @@ export async function oneshipDocumentRoutes(server: FastifyInstance) {
     const { documentVersion, job } = await server.prisma.$transaction(async (tx) => {
       const attachment = await tx.attachment.create({
         data: {
-          orgId,
+          orgId: ownerOrgId,
           entityType: 'shipment',
           entityId: shipmentId,
           fileName: safeFileName,
@@ -191,14 +203,14 @@ export async function oneshipDocumentRoutes(server: FastifyInstance) {
       let nextVersion = 1;
       if (rawGroupId) {
         const latest = await tx.documentVersion.findFirst({
-          where: { orgId, shipmentId, documentGroupId: rawGroupId },
+          where: { orgId: ownerOrgId, shipmentId, documentGroupId: rawGroupId },
           orderBy: { version: 'desc' },
           select: { version: true },
         });
         if (latest) {
           nextVersion = latest.version + 1;
           await tx.documentVersion.updateMany({
-            where: { orgId, shipmentId, documentGroupId: rawGroupId, isLatest: true },
+            where: { orgId: ownerOrgId, shipmentId, documentGroupId: rawGroupId, isLatest: true },
             data: { isLatest: false },
           });
         }
@@ -206,14 +218,14 @@ export async function oneshipDocumentRoutes(server: FastifyInstance) {
 
       const createdVersion = await tx.documentVersion.create({
         data: {
-          orgId,
+          orgId: ownerOrgId,
           shipmentId,
           attachmentId: attachment.id,
           documentGroupId,
           documentType,
           version: nextVersion,
           isLatest: true,
-          uploadedByOrgId: orgId,
+          uploadedByOrgId: callerOrgId,
           uploadedBy,
           approvalStatus: 'UNVERIFIED',
         },
@@ -231,13 +243,51 @@ export async function oneshipDocumentRoutes(server: FastifyInstance) {
 
       const createdJob = await tx.documentProcessingJob.create({
         data: {
-          orgId,
+          orgId: ownerOrgId,
           shipmentId,
           documentVersionId: createdVersion.id,
           idempotencyKey,
           correlationId,
           schemaVersion: LOGISTICS_SCHEMA_VERSION,
           status: 'QUEUED',
+        },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          orgId: ownerOrgId,
+          entityType: 'document_version',
+          entityId: createdVersion.id,
+          action: 'oneship.document_uploaded',
+          description: `Uploaded ${documentType} v${createdVersion.version} (${safeFileName})`,
+          userId: uploadedBy,
+          changes: {
+            shipmentId,
+            documentType,
+            version: createdVersion.version,
+            fileName: safeFileName,
+            uploadedByOrgId: callerOrgId,
+            jobId: createdJob.id,
+          } as Prisma.InputJsonValue,
+        },
+      });
+
+      await tx.shipmentEvent.create({
+        data: {
+          shipmentId,
+          eventType: 'oneship.document_uploaded',
+          description: `Uploaded ${documentType} v${createdVersion.version} (${safeFileName})`,
+          source: 'user',
+          eventTime: new Date(),
+          rawPayload: {
+            documentVersionId: createdVersion.id,
+            documentType,
+            version: createdVersion.version,
+            fileName: safeFileName,
+            uploadedByOrgId: callerOrgId,
+            uploadedBy,
+            jobId: createdJob.id,
+          } as Prisma.InputJsonValue,
         },
       });
 
@@ -249,7 +299,7 @@ export async function oneshipDocumentRoutes(server: FastifyInstance) {
       const queue = container.resolve<IQueueAdapter>(TOKENS.IQueueAdapter);
       const queuePayload: DocumentProcessingQueuePayload = {
         jobId: job.id,
-        orgId,
+        orgId: ownerOrgId,
         shipmentId,
         documentVersionId: documentVersion.id,
         correlationId: job.correlationId,
@@ -264,7 +314,7 @@ export async function oneshipDocumentRoutes(server: FastifyInstance) {
       });
     } catch (err: any) {
       server.log.warn(
-        { jobId: job.id, orgId, shipmentId, err: err?.message },
+        { jobId: job.id, orgId: ownerOrgId, shipmentId, err: err?.message },
         'Failed to publish document processing job to queue; job remains QUEUED',
       );
     }
@@ -273,7 +323,8 @@ export async function oneshipDocumentRoutes(server: FastifyInstance) {
       {
         action: 'oneship.document.uploaded',
         actorId: uploadedBy,
-        orgId,
+        callerOrgId,
+        ownerOrgId,
         shipmentId,
         documentVersionId: documentVersion.id,
         jobId: job.id,
@@ -307,20 +358,26 @@ export async function oneshipDocumentRoutes(server: FastifyInstance) {
       },
     },
   }, async (req, reply) => {
-    const orgId = req.orgId!;
+    const callerOrgId = req.orgId!;
     const { shipmentId } = req.params as { shipmentId: string };
 
-    const shipment = await server.prisma.shipment.findFirst({
-      where: { id: shipmentId, orgId },
-      select: { id: true },
-    });
-    if (!shipment) {
-      reply.code(404);
-      return { data: null, error: 'Shipment not found' };
+    let access: ShipmentAccessResult;
+    try {
+      access = await assertShipmentAccess(server.prisma, {
+        shipmentId,
+        callerOrgId,
+        action: 'read',
+      });
+    } catch (err) {
+      if (err instanceof ShipmentAccessError) {
+        reply.code(err.statusCode);
+        return { data: null, error: err.message };
+      }
+      throw err;
     }
 
     const versions = await server.prisma.documentVersion.findMany({
-      where: { orgId, shipmentId },
+      where: { orgId: access.ownerOrgId, shipmentId },
       include: {
         attachment: true,
         processingJobs: {
@@ -365,11 +422,17 @@ export async function oneshipDocumentRoutes(server: FastifyInstance) {
       },
     },
   }, async (req, reply) => {
-    const orgId = req.orgId!;
+    const callerOrgId = req.orgId!;
     const { jobId } = req.params as { jobId: string };
 
     const job = await server.prisma.documentProcessingJob.findFirst({
-      where: { id: jobId, orgId },
+      where: {
+        id: jobId,
+        OR: [
+          { orgId: callerOrgId },
+          { shipment: { partners: { some: { partnerOrgId: callerOrgId, status: 'ACCEPTED' } } } },
+        ],
+      },
       include: {
         extractionResult: true,
         documentVersion: {
@@ -385,6 +448,144 @@ export async function oneshipDocumentRoutes(server: FastifyInstance) {
       return { data: null, error: 'Document processing job not found' };
     }
 
+    try {
+      await assertShipmentAccess(server.prisma, {
+        shipmentId: job.shipmentId,
+        callerOrgId,
+        action: 'read',
+      });
+    } catch (err) {
+      if (err instanceof ShipmentAccessError) {
+        reply.code(err.statusCode);
+        return { data: null, error: err.message };
+      }
+      throw err;
+    }
+
     return { data: job, error: null };
+  });
+
+  // POST /api/v1/oneship/documents/:docVersionId/verify
+  server.post('/api/v1/oneship/documents/:docVersionId/verify', {
+    schema: {
+      description: 'Approve or reject a OneShip document version and mark its extraction result as verified.',
+      tags: ['OneShip Documents'],
+      params: {
+        type: 'object',
+        required: ['docVersionId'],
+        properties: {
+          docVersionId: { type: 'string', format: 'uuid' },
+        },
+      },
+      body: {
+        type: 'object',
+        required: ['status'],
+        properties: {
+          status: { type: 'string', enum: ['APPROVED', 'REJECTED'] },
+          notes: { type: 'string', maxLength: 2000 },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    const callerOrgId = req.orgId!;
+    const actorId = req.user?.sub ?? null;
+    const { docVersionId } = req.params as { docVersionId: string };
+    const { status, notes } = req.body as { status: 'APPROVED' | 'REJECTED'; notes?: string };
+
+    const docVersion = await server.prisma.documentVersion.findFirst({
+      where: {
+        id: docVersionId,
+        OR: [
+          { orgId: callerOrgId },
+          { shipment: { partners: { some: { partnerOrgId: callerOrgId, status: 'ACCEPTED' } } } },
+        ],
+      },
+    });
+
+    if (!docVersion) {
+      reply.code(404);
+      return { data: null, error: 'Document version not found' };
+    }
+
+    let access: ShipmentAccessResult;
+    try {
+      access = await assertShipmentAccess(server.prisma, {
+        shipmentId: docVersion.shipmentId,
+        callerOrgId,
+        action: 'verify_document',
+      });
+    } catch (err) {
+      if (err instanceof ShipmentAccessError) {
+        reply.code(err.statusCode);
+        return { data: null, error: err.message };
+      }
+      throw err;
+    }
+
+    const now = new Date();
+    const updatedVersion = await server.prisma.$transaction(async (tx) => {
+      const updated = await tx.documentVersion.update({
+        where: { id: docVersion.id, orgId: access.ownerOrgId },
+        data: {
+          approvalStatus: status,
+          approvedBy: actorId,
+          approvedAt: now,
+        },
+        include: {
+          attachment: true,
+        },
+      });
+
+      await tx.documentExtractionResult.updateMany({
+        where: { orgId: access.ownerOrgId, documentVersionId: docVersion.id },
+        data: {
+          verificationStatus: 'VERIFIED',
+          verifiedBy: actorId,
+          verifiedAt: now,
+        },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          orgId: access.ownerOrgId,
+          entityType: 'document_version',
+          entityId: docVersion.id,
+          action: 'oneship.document_verified',
+          description: `Document ${docVersion.documentType} v${docVersion.version} marked ${status}${notes ? `: ${notes}` : ''}`,
+          userId: actorId,
+          changes: {
+            shipmentId: docVersion.shipmentId,
+            previousStatus: docVersion.approvalStatus,
+            approvalStatus: status,
+            verificationStatus: 'VERIFIED',
+            notes: notes ?? null,
+            verifiedByOrgId: callerOrgId,
+          } as Prisma.InputJsonValue,
+        },
+      });
+
+      await tx.shipmentEvent.create({
+        data: {
+          shipmentId: docVersion.shipmentId,
+          eventType: 'oneship.document_verified',
+          description: `Document ${docVersion.documentType} v${docVersion.version} ${status.toLowerCase()}${notes ? ` (${notes})` : ''}`,
+          source: 'user',
+          eventTime: now,
+          rawPayload: {
+            documentVersionId: docVersion.id,
+            documentType: docVersion.documentType,
+            version: docVersion.version,
+            status,
+            notes: notes ?? null,
+            verifiedBy: actorId,
+            verifiedByOrgId: callerOrgId,
+          } as Prisma.InputJsonValue,
+        },
+      });
+
+      return updated;
+    });
+
+    return { data: updatedVersion, error: null };
   });
 }

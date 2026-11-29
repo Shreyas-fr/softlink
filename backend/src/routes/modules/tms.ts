@@ -64,6 +64,7 @@ import { quoteRoutes } from '../quotes.js';
 import { brokerReportRoutes } from '../brokerReports.js';
 import { reportsDashboardRoutes } from '../reportsDashboard.js';
 import { oneshipDocumentRoutes } from '../oneshipDocuments.js';
+import { oneshipCollaborationRoutes } from '../oneshipCollaboration.js';
 
 /**
  * Registered at the root, outside the JWT scope. These routes are public or authenticate
@@ -135,4 +136,5 @@ export async function registerTmsAuthenticatedRoutes(app: FastifyInstance): Prom
   await app.register(brokerReportRoutes);
   await app.register(reportsDashboardRoutes);
   await app.register(oneshipDocumentRoutes);
+  await app.register(oneshipCollaborationRoutes);
 }

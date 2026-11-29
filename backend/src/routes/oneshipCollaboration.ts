@@ -1,0 +1,818 @@
+import { FastifyInstance } from 'fastify';
+import type { Prisma } from '@prisma/client';
+import {
+  assertShipmentAccess,
+  isValidPartnerRole,
+  ONESHIP_PARTNER_ROLES,
+  ShipmentAccessError,
+  type ShipmentAccessResult,
+} from '../services/docIntelligence/shipmentAccess.js';
+import { runShipmentComparison } from '../services/docIntelligence/DiscrepancyOrchestrator.js';
+
+export async function oneshipCollaborationRoutes(server: FastifyInstance) {
+  // 1. GET /api/v1/oneship/shipments
+  server.get('/api/v1/oneship/shipments', {
+    schema: {
+      description: 'List all shipments owned by or shared (ACCEPTED) with the caller organization.',
+      tags: ['OneShip Collaboration'],
+    },
+  }, async (req) => {
+    const callerOrgId = req.orgId!;
+
+    const shipments = await server.prisma.shipment.findMany({
+      where: {
+        archived: false,
+        deletedAt: null,
+        OR: [
+          { orgId: callerOrgId },
+          { partners: { some: { partnerOrgId: callerOrgId, status: 'ACCEPTED' } } },
+        ],
+      },
+      include: {
+        origin: { select: { id: true, name: true, city: true, country: true } },
+        destination: { select: { id: true, name: true, city: true, country: true } },
+        customer: { select: { id: true, name: true } },
+        partners: true,
+        externalReferences: true,
+        _count: {
+          select: {
+            documentVersions: true,
+            documentDiscrepancies: { where: { reviewStatus: 'OPEN' } },
+          },
+        },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    const data = shipments.map((shipment) => {
+      const isOwner = shipment.orgId === callerOrgId;
+      const partnerEntry = shipment.partners.find(
+        (p) => p.partnerOrgId === callerOrgId && p.status === 'ACCEPTED',
+      );
+      return {
+        ...shipment,
+        isOwner,
+        accessRole: isOwner ? 'OWNER' : (partnerEntry?.partnerRole ?? null),
+      };
+    });
+
+    return { data, error: null };
+  });
+
+  // 2. GET /api/v1/oneship/shipments/:shipmentId
+  server.get('/api/v1/oneship/shipments/:shipmentId', {
+    schema: {
+      description: 'Get OneShip shipment details including origin, destination, customer, partners, and external references.',
+      tags: ['OneShip Collaboration'],
+      params: {
+        type: 'object',
+        required: ['shipmentId'],
+        properties: {
+          shipmentId: { type: 'string', format: 'uuid' },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    const callerOrgId = req.orgId!;
+    const { shipmentId } = req.params as { shipmentId: string };
+
+    let access: ShipmentAccessResult;
+    try {
+      access = await assertShipmentAccess(server.prisma, {
+        shipmentId,
+        callerOrgId,
+        action: 'read',
+      });
+    } catch (err) {
+      if (err instanceof ShipmentAccessError) {
+        reply.code(err.statusCode);
+        return { data: null, error: err.message };
+      }
+      throw err;
+    }
+
+    const shipment = await server.prisma.shipment.findFirst({
+      where: { id: shipmentId, orgId: access.ownerOrgId },
+      include: {
+        origin: true,
+        destination: true,
+        customer: true,
+        partners: { orderBy: { createdAt: 'asc' } },
+        externalReferences: { orderBy: { createdAt: 'asc' } },
+        _count: {
+          select: {
+            documentVersions: true,
+            documentDiscrepancies: { where: { reviewStatus: 'OPEN' } },
+          },
+        },
+      },
+    });
+
+    if (!shipment) {
+      reply.code(404);
+      return { data: null, error: 'Shipment not found' };
+    }
+
+    // Enrich partner entries with organization names for display
+    const orgIds = Array.from(new Set([shipment.orgId, ...shipment.partners.map((p) => p.partnerOrgId)]));
+    const orgs = await server.prisma.organization.findMany({
+      where: { id: { in: orgIds } },
+      select: { id: true, name: true },
+    });
+    const orgNameById = new Map(orgs.map((o) => [o.id, o.name]));
+
+    const enrichedPartners = shipment.partners.map((p) => ({
+      ...p,
+      partnerOrgName: orgNameById.get(p.partnerOrgId) ?? null,
+    }));
+
+    return {
+      data: {
+        ...shipment,
+        ownerOrgName: orgNameById.get(shipment.orgId) ?? null,
+        partners: enrichedPartners,
+        isOwner: access.isOwner,
+        accessRole: access.accessRole,
+      },
+      error: null,
+    };
+  });
+
+  // 3. POST /api/v1/oneship/shipments/:shipmentId/external-references
+  server.post('/api/v1/oneship/shipments/:shipmentId/external-references', {
+    schema: {
+      description: 'Attach an external reference (e.g., forwarder ref, booking number, B/L number) to a shipment.',
+      tags: ['OneShip Collaboration'],
+      params: {
+        type: 'object',
+        required: ['shipmentId'],
+        properties: {
+          shipmentId: { type: 'string', format: 'uuid' },
+        },
+      },
+      body: {
+        type: 'object',
+        required: ['refType', 'refValue'],
+        properties: {
+          refType: { type: 'string', minLength: 1, maxLength: 64 },
+          refValue: { type: 'string', minLength: 1, maxLength: 256 },
+          source: { type: 'string', maxLength: 128 },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    const callerOrgId = req.orgId!;
+    const { shipmentId } = req.params as { shipmentId: string };
+    const { refType, refValue, source } = req.body as {
+      refType: string;
+      refValue: string;
+      source?: string;
+    };
+
+    let access: ShipmentAccessResult;
+    try {
+      access = await assertShipmentAccess(server.prisma, {
+        shipmentId,
+        callerOrgId,
+        action: 'upload_document',
+      });
+    } catch (err) {
+      if (err instanceof ShipmentAccessError) {
+        reply.code(err.statusCode);
+        return { data: null, error: err.message };
+      }
+      throw err;
+    }
+
+    const normalizedType = refType.trim().toUpperCase();
+    const normalizedValue = refValue.trim();
+
+    const ref = await server.prisma.shipmentExternalReference.upsert({
+      where: {
+        orgId_refType_refValue: {
+          orgId: access.ownerOrgId,
+          refType: normalizedType,
+          refValue: normalizedValue,
+        },
+      },
+      create: {
+        orgId: access.ownerOrgId,
+        shipmentId,
+        refType: normalizedType,
+        refValue: normalizedValue,
+        source: source?.trim() || null,
+      },
+      update: {
+        shipmentId,
+        source: source?.trim() || null,
+      },
+    });
+
+    reply.code(201);
+    return { data: ref, error: null };
+  });
+
+  // 4. POST /api/v1/oneship/shipments/:shipmentId/partners
+  server.post('/api/v1/oneship/shipments/:shipmentId/partners', {
+    schema: {
+      description: 'Invite (or re-invite) a partner organization to collaborate on a shipment. Owner only.',
+      tags: ['OneShip Collaboration'],
+      params: {
+        type: 'object',
+        required: ['shipmentId'],
+        properties: {
+          shipmentId: { type: 'string', format: 'uuid' },
+        },
+      },
+      body: {
+        type: 'object',
+        required: ['partnerOrgId', 'partnerRole'],
+        properties: {
+          partnerOrgId: { type: 'string', format: 'uuid' },
+          partnerRole: { type: 'string', enum: [...ONESHIP_PARTNER_ROLES] },
+          invitedEmail: { type: 'string', maxLength: 320 },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    const callerOrgId = req.orgId!;
+    const actorId = req.user?.sub ?? null;
+    const { shipmentId } = req.params as { shipmentId: string };
+    const { partnerOrgId, partnerRole, invitedEmail } = req.body as {
+      partnerOrgId: string;
+      partnerRole: string;
+      invitedEmail?: string;
+    };
+
+    let access: ShipmentAccessResult;
+    try {
+      access = await assertShipmentAccess(server.prisma, {
+        shipmentId,
+        callerOrgId,
+        action: 'invite_partner',
+      });
+    } catch (err) {
+      if (err instanceof ShipmentAccessError) {
+        reply.code(err.statusCode);
+        return { data: null, error: err.message };
+      }
+      throw err;
+    }
+
+    const normalizedRole = partnerRole.trim().toUpperCase();
+    if (!isValidPartnerRole(normalizedRole)) {
+      reply.code(400);
+      return {
+        data: null,
+        error: `partnerRole must be one of: ${ONESHIP_PARTNER_ROLES.join(', ')}`,
+      };
+    }
+
+    if (partnerOrgId === access.ownerOrgId) {
+      reply.code(400);
+      return { data: null, error: 'Cannot invite the owning organization as a partner' };
+    }
+
+    const targetOrg = await server.prisma.organization.findUnique({
+      where: { id: partnerOrgId },
+      select: { id: true, name: true },
+    });
+    if (!targetOrg) {
+      reply.code(404);
+      return { data: null, error: 'Partner organization not found' };
+    }
+
+    const now = new Date();
+    const partner = await server.prisma.$transaction(async (tx) => {
+      const existing = await tx.shipmentPartner.findFirst({
+        where: { orgId: access.ownerOrgId, shipmentId, partnerOrgId },
+      });
+
+      const saved = existing
+        ? await tx.shipmentPartner.update({
+            where: { id: existing.id, orgId: access.ownerOrgId },
+            data: {
+              partnerRole: normalizedRole,
+              status: 'INVITED',
+              invitedBy: actorId,
+              invitedEmail: invitedEmail?.trim() || null,
+              acceptedAt: null,
+            },
+          })
+        : await tx.shipmentPartner.create({
+            data: {
+              orgId: access.ownerOrgId,
+              shipmentId,
+              partnerOrgId,
+              partnerRole: normalizedRole,
+              status: 'INVITED',
+              invitedBy: actorId,
+              invitedEmail: invitedEmail?.trim() || null,
+            },
+          });
+
+      await tx.auditLog.create({
+        data: {
+          orgId: access.ownerOrgId,
+          entityType: 'shipment_partner',
+          entityId: saved.id,
+          action: 'oneship.partner_invited',
+          description: `Invited ${targetOrg.name} as ${normalizedRole}`,
+          userId: actorId,
+          changes: {
+            shipmentId,
+            partnerOrgId,
+            partnerOrgName: targetOrg.name,
+            partnerRole: normalizedRole,
+            invitedEmail: invitedEmail?.trim() || null,
+          } as Prisma.InputJsonValue,
+        },
+      });
+
+      await tx.shipmentEvent.create({
+        data: {
+          shipmentId,
+          eventType: 'oneship.partner_invited',
+          description: `Invited ${targetOrg.name} (${normalizedRole}) to collaborate`,
+          source: 'user',
+          eventTime: now,
+          rawPayload: {
+            partnerId: saved.id,
+            partnerOrgId,
+            partnerOrgName: targetOrg.name,
+            partnerRole: normalizedRole,
+            invitedBy: actorId,
+            invitedEmail: invitedEmail?.trim() || null,
+          } as Prisma.InputJsonValue,
+        },
+      });
+
+      return saved;
+    });
+
+    reply.code(201);
+    return {
+      data: {
+        ...partner,
+        partnerOrgName: targetOrg.name,
+      },
+      error: null,
+    };
+  });
+
+  // 5. GET /api/v1/oneship/invitations
+  server.get('/api/v1/oneship/invitations', {
+    schema: {
+      description: 'List pending shipment partner invitations for the caller organization.',
+      tags: ['OneShip Collaboration'],
+    },
+  }, async (req) => {
+    const callerOrgId = req.orgId!;
+
+    // tenancy-exempt: scoped by partnerOrgId from caller's verified org scope
+    const invitations = await server.prisma.shipmentPartner.findMany({
+      where: {
+        partnerOrgId: callerOrgId,
+        status: 'INVITED',
+      },
+      include: {
+        shipment: {
+          select: {
+            id: true,
+            reference: true,
+            status: true,
+            orgId: true,
+            origin: { select: { id: true, name: true, city: true, country: true } },
+            destination: { select: { id: true, name: true, city: true, country: true } },
+            customer: { select: { id: true, name: true } },
+          },
+        },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    const ownerOrgIds = Array.from(new Set(invitations.map((inv) => inv.orgId)));
+    const ownerOrgs = ownerOrgIds.length
+      ? await server.prisma.organization.findMany({
+          where: { id: { in: ownerOrgIds } },
+          select: { id: true, name: true },
+        })
+      : [];
+    const ownerNameById = new Map(ownerOrgs.map((o) => [o.id, o.name]));
+
+    const data = invitations.map((inv) => ({
+      ...inv,
+      ownerOrgName: ownerNameById.get(inv.orgId) ?? null,
+    }));
+
+    return { data, error: null };
+  });
+
+  // 6. POST /api/v1/oneship/partners/:partnerId/accept
+  server.post('/api/v1/oneship/partners/:partnerId/accept', {
+    schema: {
+      description: 'Accept a pending shipment partner invitation addressed to the caller organization.',
+      tags: ['OneShip Collaboration'],
+      params: {
+        type: 'object',
+        required: ['partnerId'],
+        properties: {
+          partnerId: { type: 'string', format: 'uuid' },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    const callerOrgId = req.orgId!;
+    const actorId = req.user?.sub ?? null;
+    const { partnerId } = req.params as { partnerId: string };
+
+    // tenancy-exempt: verifies partner.partnerOrgId === callerOrgId below and rejects mismatches with 403
+    const partner = await server.prisma.shipmentPartner.findUnique({
+      where: { id: partnerId },
+    });
+
+    if (!partner) {
+      reply.code(404);
+      return { data: null, error: 'Partner invitation not found' };
+    }
+
+    if (partner.partnerOrgId !== callerOrgId) {
+      reply.code(403);
+      return { data: null, error: 'Forbidden: you are not authorized to accept this invitation' };
+    }
+
+    if (partner.status !== 'INVITED') {
+      reply.code(400);
+      return { data: null, error: `Invitation cannot be accepted in status "${partner.status}"` };
+    }
+
+    const partnerOrg = await server.prisma.organization.findUnique({
+      where: { id: callerOrgId },
+      select: { name: true },
+    });
+
+    const now = new Date();
+    const updated = await server.prisma.$transaction(async (tx) => {
+      const accepted = await tx.shipmentPartner.update({
+        where: { id: partner.id, orgId: partner.orgId },
+        data: {
+          status: 'ACCEPTED',
+          acceptedAt: now,
+        },
+      });
+
+      await tx.auditLog.create({
+        data: {
+          orgId: partner.orgId,
+          entityType: 'shipment_partner',
+          entityId: partner.id,
+          action: 'oneship.partner_accepted',
+          description: `${partnerOrg?.name ?? callerOrgId} accepted invitation as ${partner.partnerRole}`,
+          userId: actorId,
+          changes: {
+            shipmentId: partner.shipmentId,
+            partnerOrgId: callerOrgId,
+            partnerRole: partner.partnerRole,
+            status: 'ACCEPTED',
+          } as Prisma.InputJsonValue,
+        },
+      });
+
+      await tx.shipmentEvent.create({
+        data: {
+          shipmentId: partner.shipmentId,
+          eventType: 'oneship.partner_accepted',
+          description: `${partnerOrg?.name ?? 'Partner'} accepted invitation (${partner.partnerRole})`,
+          source: 'user',
+          eventTime: now,
+          rawPayload: {
+            partnerId: partner.id,
+            partnerOrgId: callerOrgId,
+            partnerOrgName: partnerOrg?.name ?? null,
+            partnerRole: partner.partnerRole,
+            acceptedBy: actorId,
+          } as Prisma.InputJsonValue,
+        },
+      });
+
+      return accepted;
+    });
+
+    return { data: updated, error: null };
+  });
+
+  // 7. GET /api/v1/oneship/shipments/:shipmentId/discrepancies
+  server.get('/api/v1/oneship/shipments/:shipmentId/discrepancies', {
+    schema: {
+      description: 'List cross-document discrepancies for a shipment, including linked correction tasks.',
+      tags: ['OneShip Collaboration'],
+      params: {
+        type: 'object',
+        required: ['shipmentId'],
+        properties: {
+          shipmentId: { type: 'string', format: 'uuid' },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    const callerOrgId = req.orgId!;
+    const { shipmentId } = req.params as { shipmentId: string };
+
+    let access: ShipmentAccessResult;
+    try {
+      access = await assertShipmentAccess(server.prisma, {
+        shipmentId,
+        callerOrgId,
+        action: 'read',
+      });
+    } catch (err) {
+      if (err instanceof ShipmentAccessError) {
+        reply.code(err.statusCode);
+        return { data: null, error: err.message };
+      }
+      throw err;
+    }
+
+    const discrepancies = await server.prisma.documentDiscrepancy.findMany({
+      where: { orgId: access.ownerOrgId, shipmentId },
+      orderBy: [{ createdAt: 'desc' }],
+    });
+
+    const taskIds = discrepancies
+      .map((d) => d.correctionTaskId)
+      .filter((id): id is string => Boolean(id));
+
+    const issues = taskIds.length
+      ? await server.prisma.issue.findMany({
+          where: { orgId: access.ownerOrgId, id: { in: taskIds } },
+        })
+      : [];
+    const issueById = new Map(issues.map((issue) => [issue.id, issue]));
+
+    const data = discrepancies.map((d) => ({
+      ...d,
+      correctionTask: d.correctionTaskId ? (issueById.get(d.correctionTaskId) ?? null) : null,
+    }));
+
+    return { data, error: null };
+  });
+
+  // 8. POST /api/v1/oneship/shipments/:shipmentId/compare
+  server.post('/api/v1/oneship/shipments/:shipmentId/compare', {
+    schema: {
+      description: 'Trigger cross-document comparison and discrepancy detection for a shipment.',
+      tags: ['OneShip Collaboration'],
+      params: {
+        type: 'object',
+        required: ['shipmentId'],
+        properties: {
+          shipmentId: { type: 'string', format: 'uuid' },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    const callerOrgId = req.orgId!;
+    const actorId = req.user?.sub ?? null;
+    const { shipmentId } = req.params as { shipmentId: string };
+
+    let access: ShipmentAccessResult;
+    try {
+      access = await assertShipmentAccess(server.prisma, {
+        shipmentId,
+        callerOrgId,
+        action: 'compare',
+      });
+    } catch (err) {
+      if (err instanceof ShipmentAccessError) {
+        reply.code(err.statusCode);
+        return { data: null, error: err.message };
+      }
+      throw err;
+    }
+
+    const result = await runShipmentComparison(server.prisma, {
+      orgId: access.ownerOrgId,
+      shipmentId,
+      triggeredBy: actorId,
+      triggeredByOrgId: callerOrgId,
+    });
+
+    return { data: result, error: null };
+  });
+
+  // 9. PATCH /api/v1/oneship/discrepancies/:discrepancyId
+  server.patch('/api/v1/oneship/discrepancies/:discrepancyId', {
+    schema: {
+      description: 'Update the review status of a discrepancy and resolve its linked correction task when corrected or dismissed.',
+      tags: ['OneShip Collaboration'],
+      params: {
+        type: 'object',
+        required: ['discrepancyId'],
+        properties: {
+          discrepancyId: { type: 'string', format: 'uuid' },
+        },
+      },
+      body: {
+        type: 'object',
+        required: ['reviewStatus'],
+        properties: {
+          reviewStatus: { type: 'string', enum: ['ACKNOWLEDGED', 'CORRECTED', 'DISMISSED'] },
+          resolutionNotes: { type: 'string', maxLength: 2000 },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    const callerOrgId = req.orgId!;
+    const actorId = req.user?.sub ?? null;
+    const { discrepancyId } = req.params as { discrepancyId: string };
+    const { reviewStatus, resolutionNotes } = req.body as {
+      reviewStatus: 'ACKNOWLEDGED' | 'CORRECTED' | 'DISMISSED';
+      resolutionNotes?: string;
+    };
+
+    const discrepancy = await server.prisma.documentDiscrepancy.findFirst({
+      where: {
+        id: discrepancyId,
+        OR: [
+          { orgId: callerOrgId },
+          { shipment: { partners: { some: { partnerOrgId: callerOrgId, status: 'ACCEPTED' } } } },
+        ],
+      },
+    });
+
+    if (!discrepancy) {
+      reply.code(404);
+      return { data: null, error: 'Discrepancy not found' };
+    }
+
+    let access: ShipmentAccessResult;
+    try {
+      access = await assertShipmentAccess(server.prisma, {
+        shipmentId: discrepancy.shipmentId,
+        callerOrgId,
+        action: 'resolve_discrepancy',
+      });
+    } catch (err) {
+      if (err instanceof ShipmentAccessError) {
+        reply.code(err.statusCode);
+        return { data: null, error: err.message };
+      }
+      throw err;
+    }
+
+    const now = new Date();
+    const isResolved = reviewStatus === 'CORRECTED' || reviewStatus === 'DISMISSED';
+
+    const updated = await server.prisma.$transaction(async (tx) => {
+      const saved = await tx.documentDiscrepancy.update({
+        where: { id: discrepancy.id, orgId: access.ownerOrgId },
+        data: {
+          reviewStatus,
+          resolvedBy: isResolved ? actorId : discrepancy.resolvedBy,
+          resolvedAt: isResolved ? now : discrepancy.resolvedAt,
+        },
+      });
+
+      if (isResolved && discrepancy.correctionTaskId) {
+        await tx.issue.updateMany({
+          where: { id: discrepancy.correctionTaskId, orgId: access.ownerOrgId },
+          data: {
+            status: 'resolved',
+            resolvedAt: now,
+            resolvedBy: actorId,
+            resolution: resolutionNotes?.trim() || `Discrepancy marked ${reviewStatus}`,
+          },
+        });
+      }
+
+      await tx.auditLog.create({
+        data: {
+          orgId: access.ownerOrgId,
+          entityType: 'document_discrepancy',
+          entityId: discrepancy.id,
+          action: 'oneship.discrepancy_resolved',
+          description: `Discrepancy on ${discrepancy.fieldName} updated to ${reviewStatus}${resolutionNotes ? `: ${resolutionNotes}` : ''}`,
+          userId: actorId,
+          changes: {
+            shipmentId: discrepancy.shipmentId,
+            fieldName: discrepancy.fieldName,
+            previousStatus: discrepancy.reviewStatus,
+            reviewStatus,
+            resolutionNotes: resolutionNotes?.trim() || null,
+            resolvedByOrgId: callerOrgId,
+          } as Prisma.InputJsonValue,
+        },
+      });
+
+      await tx.shipmentEvent.create({
+        data: {
+          shipmentId: discrepancy.shipmentId,
+          eventType: 'oneship.discrepancy_resolved',
+          description: `Discrepancy on ${discrepancy.fieldName} marked ${reviewStatus}${resolutionNotes ? ` (${resolutionNotes})` : ''}`,
+          source: 'user',
+          eventTime: now,
+          rawPayload: {
+            discrepancyId: discrepancy.id,
+            fieldName: discrepancy.fieldName,
+            reviewStatus,
+            resolutionNotes: resolutionNotes?.trim() || null,
+            resolvedBy: actorId,
+            resolvedByOrgId: callerOrgId,
+            correctionTaskId: discrepancy.correctionTaskId,
+          } as Prisma.InputJsonValue,
+        },
+      });
+
+      return saved;
+    });
+
+    return { data: updated, error: null };
+  });
+
+  // 10. GET /api/v1/oneship/shipments/:shipmentId/tasks
+  server.get('/api/v1/oneship/shipments/:shipmentId/tasks', {
+    schema: {
+      description: 'List correction tasks (Issues) associated with a shipment.',
+      tags: ['OneShip Collaboration'],
+      params: {
+        type: 'object',
+        required: ['shipmentId'],
+        properties: {
+          shipmentId: { type: 'string', format: 'uuid' },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    const callerOrgId = req.orgId!;
+    const { shipmentId } = req.params as { shipmentId: string };
+
+    let access: ShipmentAccessResult;
+    try {
+      access = await assertShipmentAccess(server.prisma, {
+        shipmentId,
+        callerOrgId,
+        action: 'read',
+      });
+    } catch (err) {
+      if (err instanceof ShipmentAccessError) {
+        reply.code(err.statusCode);
+        return { data: null, error: err.message };
+      }
+      throw err;
+    }
+
+    const tasks = await server.prisma.issue.findMany({
+      where: {
+        orgId: access.ownerOrgId,
+        sourceEntityType: 'shipment',
+        sourceEntityId: shipmentId,
+      },
+      orderBy: [{ createdAt: 'desc' }],
+    });
+
+    return { data: tasks, error: null };
+  });
+
+  // 11. GET /api/v1/oneship/shipments/:shipmentId/timeline
+  server.get('/api/v1/oneship/shipments/:shipmentId/timeline', {
+    schema: {
+      description: 'Get the shared chronological timeline (ShipmentEvent[]) for a shipment.',
+      tags: ['OneShip Collaboration'],
+      params: {
+        type: 'object',
+        required: ['shipmentId'],
+        properties: {
+          shipmentId: { type: 'string', format: 'uuid' },
+        },
+      },
+    },
+  }, async (req, reply) => {
+    const callerOrgId = req.orgId!;
+    const { shipmentId } = req.params as { shipmentId: string };
+
+    let access: ShipmentAccessResult;
+    try {
+      access = await assertShipmentAccess(server.prisma, {
+        shipmentId,
+        callerOrgId,
+        action: 'read',
+      });
+    } catch (err) {
+      if (err instanceof ShipmentAccessError) {
+        reply.code(err.statusCode);
+        return { data: null, error: err.message };
+      }
+      throw err;
+    }
+
+    const events = await server.prisma.shipmentEvent.findMany({
+      where: {
+        shipmentId,
+        shipment: { orgId: access.ownerOrgId },
+      },
+      orderBy: [{ eventTime: 'desc' }],
+    });
+
+    return { data: events, error: null };
+  });
+}
