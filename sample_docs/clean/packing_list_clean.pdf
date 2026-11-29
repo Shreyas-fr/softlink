@@ -1,0 +1,52 @@
+%PDF-1.4
+1 0 obj
+<< /Type /Catalog /Pages 2 0 R >>
+endobj
+2 0 obj
+<< /Type /Pages /Kids [3 0 R] /Count 1 >>
+endobj
+3 0 obj
+<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>
+endobj
+4 0 obj
+<< /Length 786 >>
+stream
+BT
+/F1 11 Tf
+50 760 Td
+16 TL
+(PACKING LIST) Tj
+T* (Packing List Number: PKL-2026-002) Tj
+T* (Document Date: 2026-11-29) Tj
+T* (Shipment Reference: SHP-MUM-HAM-002) Tj
+T* (Exporter / Shipper: Mumbai Precision Exports Pvt Ltd, JNPT Nhava Sheva, Mumbai, India) Tj
+T* (Consignee: Hamburg Maritime Imports GmbH, HafenCity, Hamburg, Germany) Tj
+T* (Notify Party: EuroClear Customs Brokers GmbH, Hamburg, Germany) Tj
+T* (Country of Origin: India) Tj
+T* (Port of Loading: Nhava Sheva \(INNSA\), Mumbai, India) Tj
+T* (Destination: Hamburg \(DEHAM\), Germany) Tj
+T* (Cargo Description: Industrial Precision Brass Valves - Model PV-200) Tj
+T* (Total Quantity: 100 units) Tj
+T* (Package Count: 10 wooden crates) Tj
+T* (Gross Weight: 1250 kg) Tj
+T* (Net Weight: 1100 kg) Tj
+T* (Currency: USD) Tj
+ET
+endstream
+endobj
+5 0 obj
+<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>
+endobj
+xref
+0 6
+0000000000 65535 f 
+0000000009 00000 n 
+0000000058 00000 n 
+0000000115 00000 n 
+0000000241 00000 n 
+0000001077 00000 n 
+trailer
+<< /Size 6 /Root 1 0 R >>
+startxref
+1147
+%%EOF
