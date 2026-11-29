@@ -127,8 +127,41 @@ export interface OneShipTimelineEvent {
   eventType: string;
   description?: string | null;
   source?: string | null;
+  rawPayload?: Record<string, unknown> | null;
   eventTime: string;
   createdAt?: string;
+}
+
+export interface OneShipIntegrationEvent {
+  id: string;
+  orgId: string;
+  apiKeyId?: string | null;
+  source: string;
+  externalShipmentId?: string | null;
+  shipmentId?: string | null;
+  eventType: string;
+  idempotencyKey?: string | null;
+  normalizedPayload?: Record<string, unknown> | null;
+  status: string;
+  errorMessage?: string | null;
+  receivedAt: string;
+  shipment?: {
+    id: string;
+    reference?: string | null;
+  } | null;
+}
+
+export interface OneShipApiKey {
+  id: string;
+  name: string;
+  keyPrefix: string;
+  active: boolean;
+  lastUsedAt?: string | null;
+  createdAt: string;
+}
+
+export interface OneShipCreatedApiKey extends OneShipApiKey {
+  apiKey: string;
 }
 
 export interface OneShipPartner {

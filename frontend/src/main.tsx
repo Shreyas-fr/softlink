@@ -168,6 +168,9 @@ import VNextCreateReturn from './vnext-design/VNextCreateReturn';
 import VNextReturnDetail from './vnext-design/VNextReturnDetail';
 import VNextRefundReview from './vnext-design/VNextRefundReview';
 
+// OneShip
+import OneShipIntegrationsPage from './components/oneship/OneShipIntegrationsPage';
+
 
 import './shadcn-tokens.css';
 
@@ -387,6 +390,9 @@ root.render(
           <Route path="returns/create" element={<VNextCreateReturn />} />
           <Route path="returns/refund-review" element={<VNextRefundReview />} />
           <Route path="returns/:id" element={<VNextReturnDetail />} />
+
+          {/* OneShip Integrations */}
+          <Route path="oneship/integrations" element={<OneShipIntegrationsPage />} />
 
           {/* Integrations (sub-layout with tabs) */}
           <Route path="integrations" element={<VNextIntegrationsLayout />}>

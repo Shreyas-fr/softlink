@@ -152,6 +152,7 @@ const APPS: AppDef[] = [
         { to: '/automation-rules', icon: Zap, label: 'Automation Rules' },
         { to: '/devices', icon: Locate, label: 'Devices' },
         { to: '/cutoff-monitor', icon: AlarmClock, label: 'Cutoff At Risk' },
+        { to: '/oneship/integrations', icon: Webhook, label: 'OneShip Integrations' },
       ]},
       { title: 'Returns', items: [
         { to: '/returns', icon: Undo2, label: 'Returns / RMA' },
@@ -255,6 +256,7 @@ const APPS: AppDef[] = [
         { to: '/integrations/edi/logs', icon: ClipboardList, label: 'Transaction Log' },
         { to: '/integrations/edi/import', icon: Upload, label: 'EDI Import' },
         { to: '/integrations/carrier-tracking', icon: Locate, label: 'Carrier Tracking' },
+        { to: '/oneship/integrations', icon: Webhook, label: 'OneShip Integrations' },
       ]},
     ],
   },

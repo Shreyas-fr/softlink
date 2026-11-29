@@ -63,6 +63,13 @@ function taskPriorityVariant(priority?: string | null): BadgeTone {
   }
 }
 
+function isSimulatedTransporterEvent(ev: OneShipTimelineEvent): boolean {
+  if (ev.eventType?.startsWith('oneship.webhook.')) return true;
+  if (ev.source?.toLowerCase().includes('simulated')) return true;
+  if (ev.rawPayload && ev.rawPayload.simulated === true) return true;
+  return false;
+}
+
 export function OneShipTasksTimelineTab({
   shipmentId,
   refreshKey = 0,
@@ -217,32 +224,41 @@ export function OneShipTasksTimelineTab({
                 </div>
               ) : (
                 <div className="space-y-3">
-                  {events.map((ev) => (
-                    <div
-                      key={ev.id}
-                      className="flex flex-wrap items-start justify-between gap-2 rounded-md border border-border bg-card/50 px-3.5 py-2.5"
-                    >
-                      <div className="space-y-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <Badge variant="outline" className="font-mono text-xs">
-                            {ev.eventType}
-                          </Badge>
-                          {ev.source && (
-                            <Badge variant="muted" className="text-xs">
-                              {ev.source}
+                  {events.map((ev) => {
+                    const simulated = isSimulatedTransporterEvent(ev);
+                    return (
+                      <div
+                        key={ev.id}
+                        className="flex flex-wrap items-start justify-between gap-2 rounded-md border border-border bg-card/50 px-3.5 py-2.5"
+                      >
+                        <div className="space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Badge variant="outline" className="font-mono text-xs">
+                              {ev.eventType}
                             </Badge>
-                          )}
+                            {simulated ? (
+                              <Badge variant="info" className="text-xs">
+                                Simulated transporter system
+                              </Badge>
+                            ) : (
+                              ev.source && (
+                                <Badge variant="muted" className="text-xs">
+                                  {ev.source}
+                                </Badge>
+                              )
+                            )}
+                          </div>
+                          <p className="text-sm text-foreground">
+                            {ev.description || ev.eventType}
+                          </p>
                         </div>
-                        <p className="text-sm text-foreground">
-                          {ev.description || ev.eventType}
-                        </p>
+                        <span className="flex items-center gap-1 text-xs text-muted-foreground">
+                          <Clock className="h-3 w-3" />
+                          {formatTimestamp(ev.eventTime || ev.createdAt)}
+                        </span>
                       </div>
-                      <span className="flex items-center gap-1 text-xs text-muted-foreground">
-                        <Clock className="h-3 w-3" />
-                        {formatTimestamp(ev.eventTime || ev.createdAt)}
-                      </span>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </CardContent>
