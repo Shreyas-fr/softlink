@@ -136,6 +136,8 @@ model Shipment {
   integrationEvents         IntegrationEvent[]
   complianceSnapshots       ShipmentComplianceSnapshot[]
   complianceOverrides       ComplianceFindingOverride[]
+  digitalTwinState          ShipmentDigitalTwinState?
+  twinCheckpoints           ShipmentTwinCheckpoint[]
 
   consolidationShipment ConsolidationShipment?
   @@index([customerId])
@@ -2926,4 +2928,52 @@ model ComplianceFindingOverride {
 
   @@index([orgId, shipmentId, ruleId])
   @@index([snapshotId])
+}
+
+/// Canonical derived read-model projection for OneShip Phase 5 Shipment Digital Twin.
+/// Stores the unredacted canonical state; role-based commercial redaction is applied
+/// exclusively at request/serialization time. Updated via optimistic CAS on twinVersion.
+model ShipmentDigitalTwinState {
+  shipmentId          String    @id
+  orgId               String
+  twinVersion         Int       @default(1)
+  twinSchemaVersion   String    @default("oneship-twin-v1")
+  stateHashSha256     String
+  lastEventId         String?
+  lastTriggerType     String?
+  lastSourceUpdatedAt DateTime?
+  projectedAt         DateTime  @default(now())
+  stateJson           Json
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  shipment Shipment @relation(fields: [shipmentId], references: [id], onDelete: Cascade)
+
+  @@index([orgId, projectedAt])
+  @@index([orgId, lastSourceUpdatedAt])
+}
+
+/// Append-only immutable historical checkpoint for the Shipment Digital Twin.
+/// Protected against concurrent duplicates via @@unique([shipmentId, twinVersion]).
+/// Never updated or deleted via application APIs.
+model ShipmentTwinCheckpoint {
+  id                String    @id @default(uuid())
+  orgId             String
+  shipmentId        String
+  twinVersion       Int
+  twinSchemaVersion String    @default("oneship-twin-v1")
+  triggerEventId    String?
+  triggerEventType  String
+  provenanceJson    Json
+  stateHashSha256   String
+  stateJson         Json
+  diffFromPrevJson  Json?
+  retentionUntil    DateTime?
+  createdAt         DateTime  @default(now())
+
+  shipment Shipment @relation(fields: [shipmentId], references: [id], onDelete: Cascade)
+
+  @@unique([shipmentId, twinVersion])
+  @@index([orgId, shipmentId, twinVersion])
+  @@index([orgId, createdAt])
 }
