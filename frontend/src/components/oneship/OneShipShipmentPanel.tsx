@@ -164,56 +164,60 @@ export function OneShipShipmentPanel({ shipmentId }: OneShipShipmentPanelProps) 
 
   return (
     <div className="space-y-4">
-      <div className="flex flex-col gap-1.5 rounded-lg border border-border bg-muted/30 px-4 py-2.5">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-center gap-2">
-            <Sparkles className="h-4 w-4 text-primary" />
-            <span className="text-sm font-semibold">OneShip Document Intelligence &amp; Collaboration</span>
-            <Badge variant={isOwner ? 'default' : 'info'}>
-              Role: {formatPartnerRole(accessRole)}
-            </Badge>
-            {summary?.ownerOrgName && (
-              <span className="text-xs text-muted-foreground">
-                Owner: <span className="font-medium text-foreground">{summary.ownerOrgName}</span>
-              </span>
-            )}
-            {twinPulse && (
-              <button
-                type="button"
-                onClick={() => setSubTab('twin')}
-                className="inline-flex items-center"
-                title="Open Shipment Digital Twin"
-              >
-                <Badge
-                  variant={twinPulse.isStale ? 'warning' : 'success'}
-                  className="cursor-pointer gap-1 text-[11px]"
-                  data-testid="twin-pulse-badge"
-                >
-                  <Layers className="h-3 w-3" />
-                  Twin v{twinPulse.twinVersion} • {twinPulse.isStale ? 'Stale' : 'Live'}
+      <div className="flex flex-col gap-2 rounded-lg border border-border bg-card px-4 py-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div className="flex h-7 w-7 items-center justify-center rounded-md border border-primary/30 bg-primary/15 text-primary">
+              <Sparkles className="h-3.5 w-3.5" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[14px] font-semibold tracking-tight text-foreground">
+                  OneShip Shipment Intelligence
+                </span>
+                <Badge variant={isOwner ? 'default' : 'info'} className="text-[10px]">
+                  {formatPartnerRole(accessRole)}
                 </Badge>
-              </button>
-            )}
+                {twinPulse && (
+                  <button
+                    type="button"
+                    onClick={() => setSubTab('twin')}
+                    className="inline-flex items-center"
+                    title="Open Shipment Digital Twin console"
+                  >
+                    <Badge
+                      variant={twinPulse.isStale ? 'warning' : 'success'}
+                      className="cursor-pointer gap-1 font-mono text-[10px]"
+                      data-testid="twin-pulse-badge"
+                    >
+                      <Layers className="h-3 w-3" />
+                      Twin v{twinPulse.twinVersion} • {twinPulse.isStale ? 'Stale' : 'Live'}
+                    </Badge>
+                  </button>
+                )}
+              </div>
+              {summary?.ownerOrgName && (
+                <div className="text-[11px] text-muted-foreground">
+                  Owning Org: <span className="font-medium text-foreground">{summary.ownerOrgName}</span>
+                  {' '}• Export packet format is for downstream systems (not a live Logi-Sys / Live IMPEX connector)
+                </div>
+              )}
+            </div>
           </div>
           <Button
             variant="outline"
             size="sm"
             onClick={handleExportPacket}
             disabled={exporting}
-            className="gap-1.5"
+            className="h-8 gap-1.5 text-[12px]"
           >
             {exporting ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
             ) : (
               <Download className="h-3.5 w-3.5" />
             )}
-            Export packet (JSON)
+            Verified Packet (JSON)
           </Button>
-        </div>
-        <div className="flex justify-end">
-          <span className="text-[11px] text-muted-foreground">
-            Export format for downstream systems; not an integration with Logi-Sys or Live IMPEX.
-          </span>
         </div>
       </div>
 

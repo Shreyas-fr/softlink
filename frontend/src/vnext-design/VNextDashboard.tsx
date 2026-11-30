@@ -1,28 +1,24 @@
 import React, { useEffect, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import {
+  Activity,
   AlertTriangle,
   ArrowRight,
   CheckCircle2,
-  ChevronRight,
-  CircleAlert,
-  Download,
-  ExternalLink,
-  Inbox,
-  Info,
-  Loader2,
-  Package,
-  Percent,
+  Clock,
+  FileCheck2,
+  Handshake,
+  Layers,
   Plus,
+  ShieldAlert,
+  ShieldCheck,
   Truck,
 } from 'lucide-react';
 
 import { API_URL } from '../api';
-import { GradientText } from '@/components/brand/GradientText';
+import { useCurrentUser } from '../hooks/useCurrentUser';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
-import { Card, CardContent, CardHeader, CardTitle, CardDescription } from '@/components/ui/card';
-import { Separator } from '@/components/ui/separator';
 import {
   Table,
   TableBody,
@@ -31,7 +27,13 @@ import {
   TableHeader,
   TableRow,
 } from '@/components/ui/table';
-import { cn } from '@/lib/utils';
+import {
+  EmptyStatePanel,
+  KpiMetricTile,
+  PageHeader,
+  SectionPanel,
+  SkeletonRows,
+} from '@/components/oneship/ui/EnterprisePrimitives';
 
 interface Shipment {
   id: string;
@@ -42,16 +44,23 @@ interface Shipment {
   originState?: string;
   destinationCity?: string;
   destinationState?: string;
+  origin?: { city?: string; country?: string; name?: string };
+  destination?: { city?: string; country?: string; name?: string };
+  customer?: { name?: string };
+  updatedAt?: string;
   createdAt?: string;
 }
 
-interface Order {
-  id: string;
+interface SharedShipment {
+  shipmentId?: string;
+  id?: string;
+  reference?: string;
   status?: string;
-  deliveryStatus?: string;
-  deliveredAt?: string | null;
-  requestedDeliveryDate?: string | null;
-  createdAt?: string;
+  partnerRole?: string;
+  ownerOrgName?: string;
+  originCity?: string;
+  destinationCity?: string;
+  updatedAt?: string;
 }
 
 interface Issue {
@@ -59,7 +68,9 @@ interface Issue {
   title?: string;
   status?: string;
   priority?: string;
+  category?: string;
   sourceEntityId?: string;
+  assigneeName?: string | null;
   createdAt?: string;
 }
 
@@ -71,31 +82,39 @@ interface SlaSummary {
   total: number;
 }
 
-const STATUS_VARIANT = {
-  draft: 'muted',
-  ready: 'warning',
-  in_progress: 'info',
-  complete: 'success',
-} as const;
-
-const STATUS_LABEL: Record<string, string> = {
-  draft: 'Draft',
-  ready: 'Ready',
-  in_progress: 'In progress',
-  complete: 'Completed',
-};
+interface AuditEntry {
+  id: string;
+  action: string;
+  entityType: string;
+  description?: string | null;
+  userName?: string | null;
+  createdAt: string;
+}
 
 function statusToBadge(status?: string) {
-  if (!status) return { label: 'Unknown', variant: 'muted' as const };
-  const variant = (STATUS_VARIANT as Record<string, string>)[status] ?? 'muted';
-  const label = STATUS_LABEL[status] ?? status;
-  return { label, variant: variant as 'success' | 'info' | 'warning' | 'muted' };
+  switch (status?.toLowerCase()) {
+    case 'complete':
+    case 'delivered':
+      return { label: 'Completed', variant: 'success' as const };
+    case 'in_progress':
+    case 'in_transit':
+      return { label: 'In Transit', variant: 'info' as const };
+    case 'ready':
+    case 'booked':
+      return { label: 'Ready', variant: 'warning' as const };
+    case 'draft':
+      return { label: 'Draft', variant: 'secondary' as const };
+    default:
+      return { label: status ? status.replace(/_/g, ' ') : 'Active', variant: 'outline' as const };
+  }
 }
 
 function relativeTime(iso?: string): string {
-  if (!iso) return '';
+  if (!iso) return '—';
   const diff = Date.now() - new Date(iso).getTime();
-  const mins = Math.floor(diff / 60000);
+  if (Number.isNaN(diff)) return '—';
+  const mins = Math.max(0, Math.floor(diff / 60000));
+  if (mins < 1) return 'Just now';
   if (mins < 60) return `${mins}m ago`;
   const hrs = Math.floor(mins / 60);
   if (hrs < 24) return `${hrs}h ago`;
@@ -103,417 +122,445 @@ function relativeTime(iso?: string): string {
   return `${days}d ago`;
 }
 
-// Monday 00:00 (local) of the week containing `d`.
-function startOfWeek(d: Date): Date {
-  const x = new Date(d);
-  x.setHours(0, 0, 0, 0);
-  const day = x.getDay(); // 0=Sun .. 6=Sat
-  x.setDate(x.getDate() + (day === 0 ? -6 : 1 - day));
-  return x;
-}
-
-function inRange(iso: string | null | undefined, from: Date, to: Date): boolean {
-  if (!iso) return false;
-  const t = new Date(iso).getTime();
-  return t >= from.getTime() && t <= to.getTime();
+function greetingForHour(): string {
+  const h = new Date().getHours();
+  if (h < 12) return 'Good morning';
+  if (h < 18) return 'Good afternoon';
+  return 'Good evening';
 }
 
 export default function VNextDashboard() {
   const navigate = useNavigate();
+  const { user, hasPermission } = useCurrentUser();
   const [shipments, setShipments] = useState<Shipment[]>([]);
-  const [orders, setOrders] = useState<Order[]>([]);
+  const [sharedShipments, setSharedShipments] = useState<SharedShipment[]>([]);
   const [issues, setIssues] = useState<Issue[]>([]);
   const [slaSummary, setSlaSummary] = useState<SlaSummary | null>(null);
+  const [recentAudits, setRecentAudits] = useState<AuditEntry[]>([]);
+  const [quarantinedCount, setQuarantinedCount] = useState<number>(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
   useEffect(() => {
     let cancelled = false;
-    async function fetchData() {
+    async function load() {
       try {
-        const [shipRes, ordRes] = await Promise.all([
+        const [shipRes, sharedRes, issuesRes, slaRes, secRes] = await Promise.all([
           fetch(`${API_URL}/api/v1/shipments`),
-          fetch(`${API_URL}/api/v1/orders`),
+          fetch(`${API_URL}/api/v1/oneship/shared-shipments`).catch(() => null),
+          fetch(`${API_URL}/api/v1/issues?status=open`).catch(() => null),
+          fetch(`${API_URL}/api/v1/sla/summary`).catch(() => null),
+          fetch(`${API_URL}/api/v1/oneship/security/overview`).catch(() => null),
         ]);
-        if (!shipRes.ok) throw new Error('Failed to load shipments');
-        if (!ordRes.ok) throw new Error('Failed to load orders');
-        const shipJson = await shipRes.json();
-        const ordJson = await ordRes.json();
-        if (!cancelled) {
-          setShipments(shipJson.data || []);
-          setOrders(ordJson.data || []);
+
+        if (!cancelled && shipRes.ok) {
+          const j = await shipRes.json();
+          setShipments(Array.isArray(j.data) ? j.data : []);
         }
-        fetch(`${API_URL}/api/v1/issues`)
-          .then(r => r.json())
-          .then(json => {
-            if (!cancelled) setIssues(json.data || []);
-          })
-          .catch(() => {});
-        fetch(`${API_URL}/api/v1/sla/evaluations/summary`)
-          .then(r => r.json())
-          .then(json => {
-            if (!cancelled) setSlaSummary(json.data || null);
-          })
-          .catch(() => {});
-      } catch (e: any) {
-        if (!cancelled) setError(e.message || 'Failed to load data');
+        if (!cancelled && sharedRes && sharedRes.ok) {
+          const j = await sharedRes.json();
+          setSharedShipments(Array.isArray(j.data) ? j.data : []);
+        }
+        if (!cancelled && issuesRes && issuesRes.ok) {
+          const j = await issuesRes.json();
+          setIssues(Array.isArray(j.data) ? j.data : []);
+        }
+        if (!cancelled && slaRes && slaRes.ok) {
+          const j = await slaRes.json();
+          if (j.data) setSlaSummary(j.data);
+        }
+        if (!cancelled && secRes && secRes.ok) {
+          const j = await secRes.json();
+          if (j.data) {
+            setRecentAudits(Array.isArray(j.data.recentAuditLogs) ? j.data.recentAuditLogs.slice(0, 8) : []);
+            setQuarantinedCount(Number(j.data.summary?.quarantinedDocuments ?? 0));
+          }
+        }
+      } catch (err: any) {
+        if (!cancelled) setError(err?.message || 'Failed to load command centre metrics');
       } finally {
         if (!cancelled) setLoading(false);
       }
     }
-    fetchData();
+    load();
     return () => {
       cancelled = true;
     };
   }, []);
 
-  if (loading) {
-    return (
-      <div className="flex flex-col items-center gap-3 py-24 text-muted-foreground">
-        <Loader2 className="h-8 w-8 animate-spin" />
-        <h3 className="text-lg font-medium">Loading...</h3>
-      </div>
+  // Merge owned + shared shipments for unified portfolio visibility
+  const portfolioRows = React.useMemo(() => {
+    const map = new Map<
+      string,
+      {
+        id: string;
+        reference: string;
+        origin: string;
+        destination: string;
+        counterparty: string;
+        role: string;
+        status: string;
+        updatedAt?: string;
+      }
+    >();
+
+    for (const s of shipments) {
+      map.set(s.id, {
+        id: s.id,
+        reference: s.reference || s.referenceNumber || s.id.slice(0, 8),
+        origin: s.origin?.city || s.originCity || s.origin?.name || 'Origin',
+        destination: s.destination?.city || s.destinationCity || s.destination?.name || 'Destination',
+        counterparty: s.customer?.name || 'Owned Organization',
+        role: 'OWNER',
+        status: s.status || 'in_progress',
+        updatedAt: s.updatedAt || s.createdAt,
+      });
+    }
+
+    for (const sh of sharedShipments) {
+      const id = sh.shipmentId || sh.id;
+      if (!id || map.has(id)) continue;
+      map.set(id, {
+        id,
+        reference: sh.reference || id.slice(0, 8),
+        origin: sh.originCity || 'Origin',
+        destination: sh.destinationCity || 'Destination',
+        counterparty: sh.ownerOrgName || 'Partner Org',
+        role: sh.partnerRole || 'PARTNER',
+        status: sh.status || 'in_progress',
+        updatedAt: sh.updatedAt,
+      });
+    }
+
+    return Array.from(map.values()).sort(
+      (a, b) => new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime(),
     );
-  }
+  }, [shipments, sharedShipments]);
 
-  if (error) {
-    return (
-      <div className="flex flex-col items-center gap-3 py-24 text-destructive">
-        <CircleAlert className="h-8 w-8" />
-        <h3 className="text-lg font-medium">Error</h3>
-        <p className="text-sm text-muted-foreground">{error}</p>
-      </div>
-    );
-  }
-
-  // ── This-week window (Monday 00:00 → now) ──────────────────────────────
-  const now = new Date();
-  const weekStart = startOfWeek(now);
-  const weekEnd = new Date(startOfWeek(now).getTime() + 7 * 86400000 - 1); // Sunday 23:59:59.999
-
-  const shipmentsThisWeek = shipments.filter(s => inRange(s.createdAt, weekStart, now));
-  const ordersThisWeek = orders.filter(o => inRange(o.createdAt, weekStart, now));
-  // Current status mix across ALL shipments, not just ones created this week —
-  // "in progress" / "complete" describe a shipment's present state, so scoping
-  // them to this week's creations would hide the bulk of what's actually active.
-  const inProgressCount = shipments.filter(s => s.status === 'in_progress').length;
-  const completedCount = shipments.filter(s => s.status === 'complete').length;
-  const deliveredThisWeek = orders.filter(o => inRange(o.deliveredAt, weekStart, now));
-  const exceptionsThisWeek = issues.filter(i => inRange(i.createdAt, weekStart, now));
-
-  // Open issues are a standing worklist, not week-scoped — keep showing current ones.
-  const activeIssues = issues
-    .filter(i => i.status === 'open' || i.status === 'in_progress')
-    .slice(0, 5);
-
-  // Real on-time rate: of orders delivered THIS WEEK with a requested date,
-  // the share that arrived on or before that date. Null when nothing measurable yet.
-  const measurableDeliveries = deliveredThisWeek.filter(o => o.requestedDeliveryDate);
-  const onTimeCount = measurableDeliveries.filter(
-    o => new Date(o.deliveredAt!).getTime() <= new Date(o.requestedDeliveryDate!).getTime(),
+  const activeCount = portfolioRows.filter(
+    r => r.status !== 'complete' && r.status !== 'archived' && r.status !== 'delivered',
   ).length;
-  const onTimeRate = measurableDeliveries.length > 0
-    ? ((onTimeCount / measurableDeliveries.length) * 100).toFixed(1)
-    : null;
-  const onTimeTone = onTimeRate === null
-    ? 'primary'
-    : parseFloat(onTimeRate) >= 95 ? 'success' : parseFloat(onTimeRate) >= 85 ? 'warning' : 'danger';
+  const highPriorityIssues = issues.filter(i => i.priority === 'high' || i.priority === 'critical');
+  const breachedOrWarningSla = (slaSummary?.breached ?? 0) + (slaSummary?.warning ?? 0);
+  const canCreateShipment = hasPermission('shipments:write') || hasPermission('*');
 
-  const recentShipments = [...shipmentsThisWeek]
-    .sort((a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime())
-    .slice(0, 5);
-
-  const fmtDay = (d: Date) => d.toLocaleDateString('en-US', { month: 'short', day: 'numeric' });
-  const weekLabel = `This week · ${fmtDay(weekStart)} – ${fmtDay(weekEnd)}`;
-
-  // No real activity this week → frosted "awaiting data" view rather than a wall of zeros.
-  const noActivityThisWeek =
-    shipmentsThisWeek.length === 0 &&
-    ordersThisWeek.length === 0 &&
-    deliveredThisWeek.length === 0 &&
-    exceptionsThisWeek.length === 0;
-
-  const stats = [
-    { label: 'Shipments created', value: shipmentsThisWeek.length, icon: Truck, tone: 'primary', onClick: () => navigate('/shipments') },
-    { label: 'Orders created', value: ordersThisWeek.length, icon: Package, tone: 'accent', onClick: () => navigate('/orders') },
-    { label: 'In progress', value: inProgressCount, icon: Truck, tone: 'warning', onClick: () => navigate('/shipments') },
-    { label: 'Completed', value: completedCount, icon: CheckCircle2, tone: 'success', onClick: () => navigate('/shipments') },
-    { label: 'On-time delivery', value: onTimeRate === null ? '—' : `${onTimeRate}%`, icon: Percent, tone: onTimeTone },
-  ];
-
-  const tones = {
-    primary: 'bg-primary/10 text-primary',
-    accent: 'bg-accent/15 text-accent',
-    success: 'bg-success/15 text-success',
-    warning: 'bg-warning/15 text-warning',
-    danger: 'bg-destructive/15 text-destructive',
-  };
-
-  const pageHeader = (
-    <div className="flex flex-wrap items-end justify-between gap-4">
-      <div>
-        <div className="text-xs font-semibold uppercase tracking-[0.14em] text-primary">{weekLabel}</div>
-        <h1 className="mt-2 text-4xl font-bold tracking-tight">
-          <GradientText>Dashboard</GradientText>
-        </h1>
-      </div>
-      <div className="flex gap-2">
-        <Button variant="outline" disabled={noActivityThisWeek}>
-          <Download className="h-4 w-4" />
-          Export
-        </Button>
-        <Button variant="gradient" onClick={() => navigate('/shipments/create')}>
-          <Plus className="h-4 w-4" />
-          New shipment
-        </Button>
-      </div>
-    </div>
-  );
-
-  if (noActivityThisWeek) {
-    return (
-      <div className="space-y-8">
-        {pageHeader}
-        <div className="relative">
-          {/* Faint placeholder scaffold behind the frosted panel */}
-          <div className="pointer-events-none select-none space-y-8 opacity-40 blur-[3px]" aria-hidden="true">
-            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
-              {[Truck, Package, Truck, CheckCircle2, Percent].map((Icon, i) => (
-                <Card key={i}>
-                  <CardContent className="p-6">
-                    <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-muted text-muted-foreground">
-                      <Icon className="h-5 w-5" />
-                    </div>
-                    <div className="mt-4 text-3xl font-bold tracking-tight text-muted-foreground">--</div>
-                    <div className="mt-1 h-3 w-24 rounded bg-muted" />
-                  </CardContent>
-                </Card>
-              ))}
-            </div>
-            <div className="grid gap-6 lg:grid-cols-3">
-              <Card className="lg:col-span-2"><CardContent className="h-64" /></Card>
-              <Card><CardContent className="h-64" /></Card>
-            </div>
-          </div>
-
-          {/* Frosted overlay */}
-          <div className="absolute inset-0 flex items-start justify-center pt-16">
-            <div className="flex max-w-md flex-col items-center gap-3 rounded-2xl border border-border/60 bg-background/60 px-10 py-12 text-center shadow-lg backdrop-blur-md">
-              <div className="flex h-14 w-14 items-center justify-center rounded-full bg-primary/10 text-primary">
-                <Inbox className="h-7 w-7" />
-              </div>
-              <h2 className="text-xl font-semibold">Awaiting data this week</h2>
-              <p className="text-sm text-muted-foreground">
-                Nothing has moved through Open TMS since {fmtDay(weekStart)}. As shipments,
-                orders, and exceptions are created this week, your live metrics will appear
-                here automatically.
-              </p>
-              <Button variant="gradient" className="mt-2" onClick={() => navigate('/shipments/create')}>
-                <Plus className="h-4 w-4" />
-                Create your first shipment
-              </Button>
-            </div>
-          </div>
-        </div>
-      </div>
-    );
-  }
+  const displayName = user?.firstName
+    ? `${user.firstName}${user.lastName ? ` ${user.lastName}` : ''}`
+    : user?.email?.split('@')[0] || 'Operator';
 
   return (
-    <div className="space-y-8">
-      {pageHeader}
-
-      <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
-        {stats.map(stat => {
-          const Icon = stat.icon;
-          return (
-            <Card key={stat.label} className={stat.onClick ? 'cursor-pointer transition-colors hover:border-primary/40' : ''}>
-              <button
-                type="button"
-                onClick={stat.onClick ?? undefined}
-                disabled={!stat.onClick}
-                className="block w-full text-left disabled:cursor-default"
+    <div className="space-y-6" data-testid="oneship-overview-dashboard">
+      {/* A. Command Centre Header */}
+      <PageHeader
+        eyebrow={
+          <>
+            <span className="h-1.5 w-1.5 rounded-full bg-success" />
+            <span>Operational Command Centre</span>
+            <span>&bull;</span>
+            <span className="font-mono">{user?.email || 'Authenticated Session'}</span>
+          </>
+        }
+        title={`${greetingForHour()}, ${displayName}`}
+        subtitle="Real-time shipment collaboration, evidence-backed compliance posture, and Digital Twin integrity across connected organizations."
+        actions={
+          <>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => navigate('/oneship/security')}
+              className="gap-1.5 text-[12px]"
+            >
+              <ShieldCheck className="h-3.5 w-3.5 text-accent" />
+              Security &amp; Audit
+            </Button>
+            {canCreateShipment && (
+              <Button
+                size="sm"
+                onClick={() => navigate('/shipments/create')}
+                className="gap-1.5 text-[12px]"
               >
-                <CardContent className="p-6">
-                  <div className={cn('flex h-10 w-10 items-center justify-center rounded-lg', tones[stat.tone as keyof typeof tones])}>
-                    <Icon className="h-5 w-5" />
-                  </div>
-                  <div className="mt-4 text-3xl font-bold tracking-tight">{stat.value}</div>
-                  <div className="mt-1 text-sm text-muted-foreground">{stat.label}</div>
-                </CardContent>
-              </button>
-            </Card>
-          );
-        })}
+                <Plus className="h-3.5 w-3.5" />
+                Create Shipment
+              </Button>
+            )}
+          </>
+        }
+      />
+
+      {error && (
+        <div className="flex items-center gap-2 rounded-lg border border-destructive/40 bg-destructive/10 px-4 py-3 text-[13px] text-destructive">
+          <AlertTriangle className="h-4 w-4 shrink-0" />
+          <span>{error}</span>
+        </div>
+      )}
+
+      {/* B. KPI Strip */}
+      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+        <KpiMetricTile
+          label="Active Shipments"
+          value={loading ? '—' : activeCount}
+          sublabel={`${portfolioRows.length} total in workspace`}
+          icon={Truck}
+          tone="primary"
+          onClick={() => navigate('/shipments')}
+        />
+        <KpiMetricTile
+          label="Multi-Org Shared"
+          value={loading ? '—' : sharedShipments.length}
+          sublabel="Cross-organization workspaces"
+          icon={Handshake}
+          tone="neutral"
+          onClick={() => navigate('/shipments')}
+        />
+        <KpiMetricTile
+          label="Open Exceptions"
+          value={loading ? '—' : issues.length}
+          sublabel={
+            highPriorityIssues.length > 0
+              ? `${highPriorityIssues.length} high/critical priority`
+              : 'No critical escalations'
+          }
+          icon={ShieldAlert}
+          tone={issues.length > 0 ? 'warning' : 'success'}
+          onClick={() => navigate('/triage/board')}
+        />
+        <KpiMetricTile
+          label="SLA At Risk"
+          value={loading ? '—' : breachedOrWarningSla}
+          sublabel={
+            slaSummary
+              ? `${slaSummary.breached} breached · ${slaSummary.warning} warning`
+              : 'Live SLA posture'
+          }
+          icon={Clock}
+          tone={breachedOrWarningSla > 0 ? 'critical' : 'success'}
+          onClick={() => navigate('/sla')}
+        />
+        <KpiMetricTile
+          label="Quarantined Docs"
+          value={loading ? '—' : quarantinedCount}
+          sublabel="ClamAV upload protection"
+          icon={FileCheck2}
+          tone={quarantinedCount > 0 ? 'critical' : 'success'}
+          onClick={() => navigate('/oneship/security')}
+        />
       </div>
 
-      <div className="grid gap-6 lg:grid-cols-3">
-        <Card className="lg:col-span-2">
-          <CardHeader className="flex flex-row items-center justify-between">
-            <div>
-              <CardTitle>Recent shipments</CardTitle>
-              <CardDescription>Created this week.</CardDescription>
-            </div>
-            <Button variant="outline" size="sm" onClick={() => navigate('/shipments')}>
+      {/* C. Two-Column Operational Overview */}
+      <div className="grid gap-5 lg:grid-cols-12">
+        {/* Left: Shipment Portfolio Table (8 cols) */}
+        <SectionPanel
+          title="Shipment Portfolio"
+          description="Click any shipment to open its Digital Twin, evidence matrix, and compliance console."
+          icon={Layers}
+          className="lg:col-span-8"
+          contentClassName="p-0"
+          actions={
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => navigate('/shipments')}
+              className="h-7 gap-1 text-[12px] text-muted-foreground hover:text-foreground"
+            >
               View all
-              <ArrowRight className="h-4 w-4" />
+              <ArrowRight className="h-3.5 w-3.5" />
             </Button>
-          </CardHeader>
-          <CardContent className="p-0">
-            <Separator />
-            {recentShipments.length === 0 ? (
-              <div className="px-6 py-12 text-center text-sm text-muted-foreground">
-                No shipments created this week
+          }
+        >
+          {loading ? (
+            <div className="p-4">
+              <SkeletonRows count={4} />
+            </div>
+          ) : portfolioRows.length === 0 ? (
+            <div className="p-4">
+              <EmptyStatePanel
+                icon={Truck}
+                title="No shipments in workspace yet"
+                description="Create a shipment or accept a partner invitation to begin document verification and Digital Twin tracking."
+                action={
+                  canCreateShipment ? (
+                    <Button size="sm" onClick={() => navigate('/shipments/create')}>
+                      <Plus className="mr-1.5 h-3.5 w-3.5" />
+                      Create Shipment
+                    </Button>
+                  ) : undefined
+                }
+              />
+            </div>
+          ) : (
+            <Table>
+              <TableHeader>
+                <TableRow className="border-border/70 bg-elevated/40 hover:bg-elevated/40">
+                  <TableHead className="h-9 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                    Reference
+                  </TableHead>
+                  <TableHead className="h-9 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                    Corridor
+                  </TableHead>
+                  <TableHead className="h-9 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                    Organization / Role
+                  </TableHead>
+                  <TableHead className="h-9 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                    Lifecycle
+                  </TableHead>
+                  <TableHead className="h-9 text-right text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                    Activity
+                  </TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {portfolioRows.slice(0, 8).map(row => {
+                  const badge = statusToBadge(row.status);
+                  return (
+                    <TableRow
+                      key={row.id}
+                      onClick={() => navigate(`/shipments/${row.id}`)}
+                      className="cursor-pointer border-border/60 transition-colors hover:bg-elevated/60"
+                    >
+                      <TableCell className="py-2.5 font-mono text-[13px] font-semibold text-foreground">
+                        {row.reference}
+                      </TableCell>
+                      <TableCell className="py-2.5 text-[13px] text-foreground">
+                        <span className="inline-flex items-center gap-1.5">
+                          <span>{row.origin}</span>
+                          <ArrowRight className="h-3 w-3 text-muted-foreground" />
+                          <span>{row.destination}</span>
+                        </span>
+                      </TableCell>
+                      <TableCell className="py-2.5">
+                        <div className="flex items-center gap-2">
+                          <span className="truncate text-[12px] text-muted-foreground">
+                            {row.counterparty}
+                          </span>
+                          <Badge variant="outline" className="px-1.5 py-0 text-[10px]">
+                            {row.role.replace(/_/g, ' ')}
+                          </Badge>
+                        </div>
+                      </TableCell>
+                      <TableCell className="py-2.5">
+                        <Badge variant={badge.variant}>{badge.label}</Badge>
+                      </TableCell>
+                      <TableCell className="py-2.5 text-right font-mono text-[12px] text-muted-foreground">
+                        {relativeTime(row.updatedAt)}
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+          )}
+        </SectionPanel>
+
+        {/* Right: Attention Required + Audit Activity (4 cols) */}
+        <div className="space-y-5 lg:col-span-4">
+          <SectionPanel
+            title="Attention Required"
+            description="Open discrepancies, exceptions, and corrective tasks."
+            icon={AlertTriangle}
+            actions={
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => navigate('/triage/board')}
+                className="h-7 text-[12px] text-muted-foreground hover:text-foreground"
+              >
+                All tasks
+              </Button>
+            }
+          >
+            {loading ? (
+              <SkeletonRows count={3} />
+            ) : issues.length === 0 ? (
+              <div className="flex items-center gap-2 rounded-md border border-success/30 bg-success/10 px-3 py-2.5 text-[12px] text-success">
+                <CheckCircle2 className="h-4 w-4 shrink-0" />
+                <span>No open exceptions or unresolved discrepancies.</span>
               </div>
             ) : (
-              <Table>
-                <TableHeader>
-                  <TableRow>
-                    <TableHead>Shipment</TableHead>
-                    <TableHead>Route</TableHead>
-                    <TableHead>Status</TableHead>
-                  </TableRow>
-                </TableHeader>
-                <TableBody>
-                  {recentShipments.map(s => {
-                    const badge = statusToBadge(s.status);
-                    const origin = s.originCity && s.originState ? `${s.originCity}, ${s.originState}` : s.originCity || 'N/A';
-                    const dest = s.destinationCity && s.destinationState ? `${s.destinationCity}, ${s.destinationState}` : s.destinationCity || 'N/A';
-                    return (
-                      <TableRow
-                        key={s.id}
-                        onClick={() => navigate(`/shipments/${s.id}`)}
-                        className="cursor-pointer"
-                      >
-                        <TableCell className="font-mono text-sm font-semibold">
-                          {s.reference || s.referenceNumber || `SHP-${s.id}`}
-                        </TableCell>
-                        <TableCell>
-                          <div className="text-sm">{origin}</div>
-                          <div className="text-xs text-muted-foreground">to {dest}</div>
-                        </TableCell>
-                        <TableCell>
-                          <Badge variant={badge.variant}>{badge.label}</Badge>
-                        </TableCell>
-                      </TableRow>
-                    );
-                  })}
-                </TableBody>
-              </Table>
-            )}
-          </CardContent>
-        </Card>
-
-        <Card>
-          <CardHeader className="flex flex-row items-center justify-between">
-            <div>
-              <CardTitle>Active issues</CardTitle>
-              <CardDescription>Open exceptions waiting for review.</CardDescription>
-            </div>
-            <Button variant="outline" size="sm" onClick={() => navigate('/issues')}>
-              View board
-              <ArrowRight className="h-4 w-4" />
-            </Button>
-          </CardHeader>
-          <CardContent className="space-y-3">
-            {activeIssues.length === 0 ? (
-              <div className="py-8 text-center text-sm text-muted-foreground">No active issues</div>
-            ) : (
-              activeIssues.map(issue => {
-                const sev = (() => {
-                  if (issue.priority === 'critical' || issue.priority === 'high') return 'destructive';
-                  if (issue.priority === 'medium') return 'warning';
-                  return 'info';
-                })();
-                const tone = {
-                  destructive: 'border-destructive/30 bg-destructive/5 text-destructive',
-                  warning: 'border-warning/30 bg-warning/5 text-warning',
-                  info: 'border-info/30 bg-info/5 text-info',
-                }[sev];
-                const SevIcon = sev === 'destructive' ? AlertTriangle : sev === 'warning' ? AlertTriangle : Info;
-                return (
+              <div className="space-y-2">
+                {issues.slice(0, 5).map(issue => (
                   <button
                     key={issue.id}
                     type="button"
-                    onClick={() => navigate(`/issues/${issue.id}`)}
-                    className={cn(
-                      'flex w-full items-center gap-3 rounded-md border p-3 text-left transition-colors',
-                      tone,
-                    )}
+                    onClick={() =>
+                      issue.sourceEntityId
+                        ? navigate(`/shipments/${issue.sourceEntityId}`)
+                        : navigate(`/issues/${issue.id}`)
+                    }
+                    className="flex w-full items-start justify-between gap-2 rounded-md border border-border/70 bg-elevated/40 px-3 py-2 text-left transition-colors hover:border-primary/40 hover:bg-elevated"
                   >
-                    <SevIcon className="h-4 w-4 shrink-0" />
-                    <div className="flex-1">
-                      <div className="text-sm font-medium text-foreground">{issue.title}</div>
-                      <div className="text-xs text-muted-foreground">
-                        {issue.sourceEntityId || 'N/A'} &middot; {relativeTime(issue.createdAt)}
+                    <div className="min-w-0">
+                      <div className="truncate text-[12px] font-medium text-foreground">
+                        {issue.title || 'Open Operational Exception'}
+                      </div>
+                      <div className="mt-0.5 text-[11px] text-muted-foreground">
+                        {issue.assigneeName ? `Owner: ${issue.assigneeName}` : 'Unassigned'} &bull;{' '}
+                        {relativeTime(issue.createdAt)}
                       </div>
                     </div>
-                    <ChevronRight className="h-4 w-4 text-muted-foreground" />
+                    <Badge
+                      variant={
+                        issue.priority === 'critical' || issue.priority === 'high'
+                          ? 'destructive'
+                          : 'warning'
+                      }
+                      className="shrink-0 text-[10px] uppercase"
+                    >
+                      {issue.priority || 'open'}
+                    </Badge>
                   </button>
-                );
-              })
+                ))}
+              </div>
             )}
-          </CardContent>
-        </Card>
+          </SectionPanel>
+
+          <SectionPanel
+            title="Recent Audit Activity"
+            description="Verified system & user events for this organization."
+            icon={Activity}
+            actions={
+              <Button
+                variant="ghost"
+                size="sm"
+                onClick={() => navigate('/oneship/security')}
+                className="h-7 text-[12px] text-muted-foreground hover:text-foreground"
+              >
+                Audit log
+              </Button>
+            }
+          >
+            {loading ? (
+              <SkeletonRows count={3} />
+            ) : recentAudits.length === 0 ? (
+              <p className="text-[12px] text-muted-foreground">
+                No recent audit events recorded for this organization.
+              </p>
+            ) : (
+              <div className="space-y-2">
+                {recentAudits.slice(0, 5).map(ev => (
+                  <div
+                    key={ev.id}
+                    className="flex items-start justify-between gap-2 border-b border-border/50 pb-2 last:border-b-0 last:pb-0"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5">
+                        <code className="rounded bg-elevated px-1.5 py-0.5 text-[10px] font-medium text-primary">
+                          {ev.action}
+                        </code>
+                      </div>
+                      <p className="mt-0.5 truncate text-[11px] text-muted-foreground">
+                        {ev.description || ev.entityType}
+                      </p>
+                    </div>
+                    <span className="shrink-0 font-mono text-[10px] text-muted-foreground">
+                      {relativeTime(ev.createdAt)}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </SectionPanel>
+        </div>
       </div>
-
-      {slaSummary && slaSummary.total > 0 && (
-        <Card className="cursor-pointer transition-colors hover:border-primary/40" onClick={() => navigate('/sla')}>
-          <CardHeader className="flex flex-row items-center justify-between">
-            <CardTitle>SLA health</CardTitle>
-            <ExternalLink className="h-4 w-4 text-muted-foreground" />
-          </CardHeader>
-          <CardContent>
-            <div className="grid grid-cols-4 gap-4 text-center">
-              {[
-                { label: 'Active', value: slaSummary.active, color: 'text-info' },
-                { label: 'Warning', value: slaSummary.warning, color: 'text-warning' },
-                { label: 'Breached', value: slaSummary.breached, color: 'text-destructive' },
-                { label: 'Met', value: slaSummary.met, color: 'text-success' },
-              ].map(s => (
-                <div key={s.label}>
-                  <div className={cn('text-3xl font-bold tracking-tight', s.color)}>{s.value}</div>
-                  <div className="mt-1 text-xs text-muted-foreground">{s.label}</div>
-                </div>
-              ))}
-            </div>
-            {slaSummary.breached > 0 && (
-              <div className="mt-4 flex items-center gap-2 rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive">
-                <AlertTriangle className="h-4 w-4" />
-                {slaSummary.breached} SLA{slaSummary.breached > 1 ? 's' : ''} breached - click to view details
-              </div>
-            )}
-          </CardContent>
-        </Card>
-      )}
-
-      <Card>
-        <CardHeader>
-          <CardTitle>Delivery performance</CardTitle>
-          <CardDescription>Status of all shipments.</CardDescription>
-        </CardHeader>
-        <CardContent className="space-y-5">
-          {(() => {
-            const total = shipments.length || 1;
-            const otherCount = shipments.length - completedCount - inProgressCount;
-            return [
-              { label: 'Completed', count: completedCount, pct: parseFloat(((completedCount / total) * 100).toFixed(1)), tone: 'bg-success' },
-              { label: 'In progress', count: inProgressCount, pct: parseFloat(((inProgressCount / total) * 100).toFixed(1)), tone: 'bg-warning' },
-              { label: 'Other', count: otherCount, pct: parseFloat(((otherCount / total) * 100).toFixed(1)), tone: 'bg-destructive' },
-            ];
-          })().map(row => (
-            <div key={row.label}>
-              <div className="mb-2 flex items-center justify-between text-sm">
-                <span className="font-medium">{row.label}</span>
-                <span className="text-muted-foreground">{row.count} shipments ({row.pct}%)</span>
-              </div>
-              <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
-                <div className={cn('h-full rounded-full', row.tone)} style={{ width: `${row.pct}%` }} />
-              </div>
-            </div>
-          ))}
-        </CardContent>
-      </Card>
     </div>
   );
 }
