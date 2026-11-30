@@ -646,5 +646,67 @@ describe('OneShip Phase 4 — Trade Compliance Golden Test Corpus & Governance',
 
       await app.close();
     });
+
+    it('Assurance Check A: exposes no PUT/PATCH/DELETE mutation or deletion routes for compliance snapshots', async () => {
+      const { app } = buildComplianceApp(OWNER_ORG_ID);
+      await app.ready();
+
+      const snapId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+      const forbiddenMutations: Array<{ method: 'PUT' | 'PATCH' | 'DELETE'; url: string; payload?: any }> = [
+        { method: 'PUT', url: `/api/v1/oneship/shipments/${SHIPMENT_ID}/compliance/snapshots/${snapId}`, payload: { overallStatus: 'PASS' } },
+        { method: 'PATCH', url: `/api/v1/oneship/shipments/${SHIPMENT_ID}/compliance/snapshots/${snapId}`, payload: { overallStatus: 'PASS' } },
+        { method: 'DELETE', url: `/api/v1/oneship/shipments/${SHIPMENT_ID}/compliance/snapshots/${snapId}` },
+        { method: 'DELETE', url: `/api/v1/oneship/shipments/${SHIPMENT_ID}/compliance/snapshots` },
+      ];
+
+      for (const req of forbiddenMutations) {
+        const res = await app.inject(req);
+        expect(res.statusCode).toBe(404);
+      }
+
+      await app.close();
+    });
+
+    it('Assurance Check C: rejects override mutations/deletions and preserves original finding across repeated evaluations', async () => {
+      const { app, state } = buildComplianceApp(OWNER_ORG_ID);
+      await app.ready();
+
+      const ovRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/oneship/shipments/${SHIPMENT_ID}/compliance/overrides`,
+        payload: {
+          ruleId: 'EU_ICS2_ENS_ADVISORY',
+          overrideDecision: 'ACCEPTED_RISK',
+          justification: 'Exporter verified carrier ENS filing reference prior to vessel cutoff.',
+        },
+      });
+      expect(ovRes.statusCode).toBe(201);
+      const ovId = ovRes.json().data.id;
+
+      // No DELETE or PATCH route exists to erase an override
+      const delRes = await app.inject({
+        method: 'DELETE',
+        url: `/api/v1/oneship/shipments/${SHIPMENT_ID}/compliance/overrides/${ovId}`,
+      });
+      expect(delRes.statusCode).toBe(404);
+
+      // Snapshot taken after override still preserves original finding.status verbatim alongside overrideRefs
+      const snapRes = await app.inject({
+        method: 'POST',
+        url: `/api/v1/oneship/shipments/${SHIPMENT_ID}/compliance/evaluate`,
+        payload: {},
+      });
+      expect(snapRes.statusCode).toBe(201);
+      const snapFindings = snapRes.json().data.snapshot.findingsJson as any[];
+      const ens = snapFindings.find((f) => f.ruleId === 'EU_ICS2_ENS_ADVISORY');
+      expect(ens.status).toBe('REVIEW_REQUIRED');
+      expect(ens.effectiveStatus).toBe('PASS');
+      expect(ens.overrideRefs).toHaveLength(1);
+      expect(ens.overrideRefs[0].overrideDecision).toBe('ACCEPTED_RISK');
+      expect(state.auditLogs.filter((l) => l.action === 'compliance.finding_overridden')).toHaveLength(1);
+      expect(state.events.filter((e) => e.eventType === 'compliance.finding_overridden')).toHaveLength(1);
+
+      await app.close();
+    });
   });
 });

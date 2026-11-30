@@ -425,9 +425,20 @@ export async function oneshipSecurityAuthenticatedRoutes(server: FastifyInstance
       }
     }
 
-    await server.prisma.$transaction(async (tx) => {
-      await tx.user.update({
-        where: { id: user.id, organizationId: callerOrgId },
+    const disableResult = await server.prisma.$transaction(async (tx) => {
+      const claimed = await tx.user.updateMany({
+        where: {
+          id: user.id,
+          organizationId: callerOrgId,
+          mfaEnabled: true,
+          ...(usedRecoveryCode
+            ? {
+                mfaRecoveryCodeHashes: {
+                  equals: user.mfaRecoveryCodeHashes as Prisma.InputJsonValue,
+                },
+              }
+            : {}),
+        },
         data: {
           mfaSecret: null,
           mfaEnabled: false,
@@ -436,6 +447,10 @@ export async function oneshipSecurityAuthenticatedRoutes(server: FastifyInstance
           mfaRecoveryCodeHashes: null as unknown as Prisma.InputJsonValue,
         },
       });
+
+      if (claimed.count === 0) {
+        return { conflict: true as const };
+      }
 
       await tx.auditLog.create({
         data: {
@@ -451,7 +466,17 @@ export async function oneshipSecurityAuthenticatedRoutes(server: FastifyInstance
           userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
         },
       });
+
+      return { conflict: false as const };
     });
+
+    if (disableResult.conflict) {
+      reply.code(409);
+      return {
+        data: null,
+        error: 'MFA state changed concurrently; please retry',
+      };
+    }
 
     return {
       data: {
@@ -510,13 +535,25 @@ export async function oneshipSecurityAuthenticatedRoutes(server: FastifyInstance
       };
     }
 
-    await server.prisma.$transaction(async (tx) => {
-      await tx.user.update({
-        where: { id: user.id, organizationId: callerOrgId },
+    const recoveryResult = await server.prisma.$transaction(async (tx) => {
+      // Atomic CAS on the JSONB array: if a concurrent request already consumed a code, count === 0.
+      const claimed = await tx.user.updateMany({
+        where: {
+          id: user.id,
+          organizationId: callerOrgId,
+          mfaEnabled: true,
+          mfaRecoveryCodeHashes: {
+            equals: user.mfaRecoveryCodeHashes as Prisma.InputJsonValue,
+          },
+        },
         data: {
           mfaRecoveryCodeHashes: consumed.updatedRecords as unknown as Prisma.InputJsonValue,
         },
       });
+
+      if (claimed.count === 0) {
+        return { conflict: true as const };
+      }
 
       await tx.auditLog.create({
         data: {
@@ -530,7 +567,17 @@ export async function oneshipSecurityAuthenticatedRoutes(server: FastifyInstance
           userAgent: typeof req.headers['user-agent'] === 'string' ? req.headers['user-agent'] : null,
         },
       });
+
+      return { conflict: false as const };
     });
+
+    if (recoveryResult.conflict) {
+      reply.code(409);
+      return {
+        data: null,
+        error: 'Recovery code was already consumed by a concurrent request',
+      };
+    }
 
     return {
       data: {

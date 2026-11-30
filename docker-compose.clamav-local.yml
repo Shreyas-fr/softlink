@@ -1,0 +1,16 @@
+# LOCAL VERIFICATION ONLY — do not use in production.
+# Publishes the ClamAV daemon from docker-compose.security.yml on loopback so a
+# host-run Open TMS backend (CLAMAV_HOST=127.0.0.1) can scan against a real clamd,
+# and attaches the default network so freshclam can update signatures.
+#
+# Usage:
+#   docker compose -f docker-compose.yml -f docker-compose.security.yml \
+#     -f docker-compose.clamav-local.yml up -d clamav
+
+services:
+  clamav:
+    ports:
+      - "127.0.0.1:3310:3310"
+    networks:
+      - default
+      - oneship-internal

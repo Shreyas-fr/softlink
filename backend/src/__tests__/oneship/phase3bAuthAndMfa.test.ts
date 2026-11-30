@@ -146,6 +146,32 @@ describe('OneShip Option C — Phase 3B TOTP MFA & Refresh-Token Rotation', () =
             Object.assign(u, data);
             return { ...u };
           }),
+          // Compare-and-swap semantics mirroring Postgres conditional UPDATE ... WHERE
+          updateMany: jest.fn(async ({ where, data }: any) => {
+            let count = 0;
+            for (const u of state.users) {
+              if (where.id && u.id !== where.id) continue;
+              if (where.organizationId && u.organizationId !== where.organizationId) continue;
+              if (where.mfaEnabled !== undefined && u.mfaEnabled !== where.mfaEnabled) continue;
+              if (
+                where.mfaRecoveryCodeHashes?.equals !== undefined &&
+                JSON.stringify(u.mfaRecoveryCodeHashes) !== JSON.stringify(where.mfaRecoveryCodeHashes.equals)
+              ) continue;
+              if (Array.isArray(where.OR)) {
+                const ok = where.OR.some((c: any) =>
+                  c.mfaLastUsedStep === null
+                    ? u.mfaLastUsedStep === null
+                    : typeof c.mfaLastUsedStep?.lt === 'number'
+                      ? typeof u.mfaLastUsedStep === 'number' && u.mfaLastUsedStep < c.mfaLastUsedStep.lt
+                      : false,
+                );
+                if (!ok) continue;
+              }
+              Object.assign(u, data);
+              count++;
+            }
+            return { count };
+          }),
         },
         session: {
           create: jest.fn(async ({ data }: any) => {
@@ -221,7 +247,7 @@ describe('OneShip Option C — Phase 3B TOTP MFA & Refresh-Token Rotation', () =
         await authed.register(oneshipSecurityAuthenticatedRoutes);
       });
 
-      return { app, state };
+      return { app, state, prismaOps };
     }
 
     it('completes full MFA lifecycle: status -> enroll -> reject invalid -> verify -> disable', async () => {
@@ -448,6 +474,68 @@ describe('OneShip Option C — Phase 3B TOTP MFA & Refresh-Token Rotation', () =
       expect(disableViaRecovery.statusCode).toBe(200);
       expect(state.users[0].mfaEnabled).toBe(false);
       expect(state.users[0].mfaRecoveryCodeHashes).toBeNull();
+
+      await app.close();
+    });
+
+    it('prevents concurrent double-consumption of one recovery code and invalidates old codes on regeneration', async () => {
+      const { app, state, prismaOps } = buildSecurityApp() as any;
+      await app.ready();
+
+      const enrollRes = await app.inject({ method: 'POST', url: '/api/v1/oneship/security/mfa/enroll' });
+      const { secretBase32 } = enrollRes.json().data;
+      const verifyRes = await app.inject({
+        method: 'POST',
+        url: '/api/v1/oneship/security/mfa/verify',
+        payload: { code: generateTotpCode(secretBase32) },
+      });
+      const oldCodes: string[] = verifyRes.json().data.recoveryCodes;
+
+      // Force both requests to read the user row BEFORE either writes (worst-case interleaving).
+      const realFindUnique = prismaOps.user.findUnique.getMockImplementation();
+      let pendingReads = 0;
+      let releaseReads: () => void = () => {};
+      const bothRead = new Promise<void>((r) => { releaseReads = r; });
+      prismaOps.user.findUnique.mockImplementation(async (args: any) => {
+        const row = await realFindUnique(args);
+        pendingReads++;
+        if (pendingReads >= 2) releaseReads();
+        await bothRead;
+        return row ? JSON.parse(JSON.stringify(row)) : row;
+      });
+
+      const [a, b] = await Promise.all([
+        app.inject({ method: 'POST', url: '/api/v1/oneship/security/mfa/recovery-codes/verify', payload: { recoveryCode: oldCodes[0] } }),
+        app.inject({ method: 'POST', url: '/api/v1/oneship/security/mfa/recovery-codes/verify', payload: { recoveryCode: oldCodes[0] } }),
+      ]);
+      prismaOps.user.findUnique.mockImplementation(realFindUnique);
+
+      const statuses = [a.statusCode, b.statusCode].sort();
+      expect(statuses[0]).toBe(200);
+      expect(statuses[1]).not.toBe(200); // loser must be rejected (409 conflict)
+      const usedCount = (state.users[0].mfaRecoveryCodeHashes as any[]).filter((r) => r.usedAt !== null).length;
+      expect(usedCount).toBe(1);
+
+      // Regenerate (next TOTP step) -> every previously issued code must be invalid
+      const regen = await app.inject({
+        method: 'POST',
+        url: '/api/v1/oneship/security/mfa/recovery-codes/regenerate',
+        payload: { code: generateTotpCode(secretBase32, Date.now() + 30_000) },
+      });
+      expect(regen.statusCode).toBe(200);
+      const newCodes: string[] = regen.json().data.recoveryCodes;
+      expect(newCodes).toHaveLength(8);
+      expect(newCodes.some((c) => oldCodes.includes(c))).toBe(false);
+
+      for (const old of oldCodes.slice(1, 4)) {
+        const res = await app.inject({
+          method: 'POST',
+          url: '/api/v1/oneship/security/mfa/recovery-codes/verify',
+          payload: { recoveryCode: old },
+        });
+        expect(res.statusCode).toBe(400);
+        expect(res.json().error).toBe('Invalid recovery code');
+      }
 
       await app.close();
     });

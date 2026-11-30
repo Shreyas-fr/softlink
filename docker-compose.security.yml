@@ -3,7 +3,8 @@
 
 services:
   clamav:
-    image: clamav/clamav:stable
+    # clamav/clamav:stable is amd64-only; clamav-debian is the official multi-arch (amd64/arm64) build.
+    image: ${CLAMAV_IMAGE:-clamav/clamav-debian:stable}
     restart: unless-stopped
     security_opt:
       - no-new-privileges:true
