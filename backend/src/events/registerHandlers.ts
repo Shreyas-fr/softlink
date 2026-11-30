@@ -14,6 +14,7 @@ import { EmailHandler } from './handlers/EmailHandler.js';
 import { OrderProjection } from './projections/OrderProjection.js';
 import { ShipmentProjection } from './projections/ShipmentProjection.js';
 import { ShipmentTimelineProjection } from './projections/ShipmentTimelineProjection.js';
+import { ShipmentDigitalTwinProjection } from './projections/ShipmentDigitalTwinProjection.js';
 import { CarrierProjection } from './projections/CarrierProjection.js';
 import { CustomerProjection } from './projections/CustomerProjection.js';
 import { LaneProjection } from './projections/LaneProjection.js';
@@ -76,6 +77,7 @@ const CONCURRENCY_OVERRIDES: Record<string, () => number> = {
   'projection.order': () => envInt('PROJECTION_CONCURRENCY', 3),
   'projection.shipment': () => envInt('PROJECTION_CONCURRENCY', 3),
   'projection.shipment_timeline': () => envInt('PROJECTION_CONCURRENCY', 3),
+  'projection.shipment_digital_twin': () => envInt('PROJECTION_CONCURRENCY', 2),
   'projection.carrier': () => envInt('PROJECTION_CONCURRENCY', 3),
   'projection.customer': () => envInt('PROJECTION_CONCURRENCY', 3),
   'projection.lane': () => envInt('PROJECTION_CONCURRENCY', 3),
@@ -105,6 +107,7 @@ export async function registerEventHandlers(
     new OrderProjection(prisma),
     new ShipmentProjection(prisma),
     new ShipmentTimelineProjection(prisma),
+    new ShipmentDigitalTwinProjection(prisma),
     new CarrierProjection(prisma),
     new CustomerProjection(prisma),
     new LaneProjection(prisma),

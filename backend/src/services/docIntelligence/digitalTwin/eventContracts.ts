@@ -12,6 +12,7 @@
 export const ONESHIP_TWIN_EVENT_SCHEMA_VERSION = 1 as const;
 
 export const ONESHIP_TWIN_EVENT_TYPES = {
+  EXTERNAL_REFERENCE_ADDED: 'oneship.external_reference.added',
   PARTNER_INVITED: 'oneship.partner.invited',
   PARTNER_ACCEPTED: 'oneship.partner.accepted',
   PARTNER_REVOKED: 'oneship.partner.revoked',
@@ -62,6 +63,12 @@ export interface EventContractSpec {
 }
 
 export const ONESHIP_TWIN_EVENT_CATALOG: readonly EventContractSpec[] = Object.freeze([
+  {
+    eventName: ONESHIP_TWIN_EVENT_TYPES.EXTERNAL_REFERENCE_ADDED,
+    triggerSource: 'POST /api/v1/oneship/shipments/:shipmentId/external-references',
+    idempotencyStrategy: 'Dedupe by (externalRefId) + stateHashSha256 comparison on projection rebuild',
+    affectsDomains: ['identity', 'audit'],
+  },
   {
     eventName: ONESHIP_TWIN_EVENT_TYPES.PARTNER_INVITED,
     triggerSource: 'POST /api/v1/oneship/shipments/:shipmentId/partners',
