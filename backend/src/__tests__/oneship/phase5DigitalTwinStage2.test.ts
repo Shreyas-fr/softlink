@@ -64,6 +64,9 @@ class RetryingDlqQueueAdapter implements IQueueAdapter {
         return `job-${this.publishedCount}`;
       } catch (err: any) {
         lastErr = err?.message ?? String(err);
+        if (err?.permanent === true) {
+          break; // Immediate DLQ routing on permanent validation errors (F-2.2)
+        }
       }
     }
 
@@ -380,7 +383,7 @@ describe('OneShip Phase 5 Stage 2 — Event-Driven Digital Twin Integration (PgB
     expect(env.twinStates.has(SHIPMENT_A)).toBe(false);
     expect(getDigitalTwinProjectionMetrics().crossTenantRejectedCount).toBe(1);
 
-    // 2. Unsupported future schemaVersion -> safely skipped without throwing or corrupting state
+    // 2. Unsupported future schemaVersion -> throws PermanentEventValidationError for immediate DLQ routing (F-2.2)
     const futureEvt = buildOneShipDomainEvent({
       eventName: ONESHIP_TWIN_EVENT_TYPES.DOCUMENT_UPLOADED,
       orgId: ORG_A,
@@ -388,7 +391,10 @@ describe('OneShip Phase 5 Stage 2 — Event-Driven Digital Twin Integration (PgB
       sourceRevision: 'future:1',
     });
     futureEvt.metadata.schemaVersion = 99;
-    await projection.handle(futureEvt);
+    await expect(projection.handle(futureEvt)).rejects.toMatchObject({
+      permanent: true,
+      code: 'UNSUPPORTED_SCHEMA_VERSION',
+    });
     expect(env.twinStates.has(SHIPMENT_A)).toBe(false);
     expect(getDigitalTwinProjectionMetrics().incompatibleSchemaSkippedCount).toBe(1);
 
