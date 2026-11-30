@@ -15,6 +15,12 @@ import { DocQaClient, DocQaError, type DocQaHealthResult } from '../services/doc
 import type { DocQaExtractResponse } from '../services/docIntelligence/logisticsSchema.js';
 import { getCachedExtractionFixture } from '../services/docIntelligence/cachedExtractionFixtures.js';
 import { runShipmentComparison } from '../services/docIntelligence/DiscrepancyOrchestrator.js';
+import { ONESHIP_TWIN_EVENT_TYPES } from '../services/docIntelligence/digitalTwin/eventContracts.js';
+import {
+  buildOneShipDomainEvent,
+  fanOutOneShipOutboxEvent,
+  persistOneShipOutboxEvent,
+} from '../services/docIntelligence/digitalTwin/OneShipEventEmitter.js';
 
 function isDocQaOrOllamaUnavailable(health: DocQaHealthResult): boolean {
   if (!health.ok) {
@@ -151,7 +157,7 @@ export function createDocumentProcessingWorker(
       const warningsJson = extraction.warnings as Prisma.InputJsonValue;
       const descriptionSuffix = isCachedFallback ? ' [cached fallback]' : '';
 
-      await prisma.$transaction(async (tx) => {
+      const { extractEvt, extractEvtPersisted } = await prisma.$transaction(async (tx) => {
         const existingResult = await tx.documentExtractionResult.findFirst({
           where: { jobId: job.id, orgId },
           select: { id: true },
@@ -217,7 +223,27 @@ export function createDocumentProcessingWorker(
             } as Prisma.InputJsonValue,
           },
         });
+
+        const extractEvt = buildOneShipDomainEvent({
+          eventName: ONESHIP_TWIN_EVENT_TYPES.EXTRACTION_COMPLETED,
+          orgId,
+          shipmentId: job.shipmentId,
+          sourceRevision: `job:${job.id}:${extraction.status}`,
+          actorId: job.documentVersion.uploadedBy ?? null,
+          correlationId: job.correlationId,
+          source: 'worker',
+          payload: {
+            jobId: job.id,
+            documentVersionId: job.documentVersionId,
+            status: extraction.status,
+            isCachedFallback,
+          },
+        });
+        const extractEvtPersisted = await persistOneShipOutboxEvent(tx, extractEvt);
+        return { extractEvt, extractEvtPersisted };
       });
+
+      await fanOutOneShipOutboxEvent(extractEvt, extractEvtPersisted);
 
       if (extraction.status === 'COMPLETED' || extraction.status === 'NEEDS_REVIEW') {
         try {
@@ -347,6 +373,17 @@ export function createDocumentProcessingWorker(
           completedAt: new Date(),
         },
       });
+      const failEvt = buildOneShipDomainEvent({
+        eventName: ONESHIP_TWIN_EVENT_TYPES.EXTRACTION_FAILED,
+        orgId,
+        shipmentId: job.shipmentId,
+        sourceRevision: `job:${job.id}:FAILED`,
+        actorId: job.documentVersion.uploadedBy ?? null,
+        correlationId: job.correlationId,
+        source: 'worker',
+        payload: { jobId: job.id, documentVersionId: job.documentVersionId, errorCode },
+      });
+      await fanOutOneShipOutboxEvent(failEvt, false);
       console.error(
         `[DocumentProcessingWorker] Terminal failure on jobId=${job.id} ` +
         `(attempt ${nextAttempts}/${job.maxAttempts}, code=${errorCode}): ${errorMessage}`,

@@ -6,6 +6,11 @@
  */
 
 import { Prisma, PrismaClient } from '@prisma/client';
+import { ONESHIP_TWIN_EVENT_TYPES } from './digitalTwin/eventContracts.js';
+import {
+  buildOneShipDomainEvent,
+  fanOutOneShipOutboxEvent,
+} from './digitalTwin/OneShipEventEmitter.js';
 import {
   compareShipmentDocuments,
   type ComparisonDocument,
@@ -438,6 +443,23 @@ export async function runShipmentComparison(
   }
 
   const totalOpen = existingDiscrepancies.filter((d) => d.reviewStatus === 'OPEN').length;
+
+  if (created.length > 0 || autoCorrected.length > 0) {
+    const discEvt = buildOneShipDomainEvent({
+      eventName: ONESHIP_TWIN_EVENT_TYPES.DISCREPANCY_DETECTED,
+      orgId,
+      shipmentId,
+      sourceRevision: `discrepancies:created=${created.length}:corrected=${autoCorrected.length}:open=${totalOpen}`,
+      actorId: triggeredBy ?? null,
+      source: 'system',
+      payload: {
+        createdCount: created.length,
+        autoCorrectedCount: autoCorrected.length,
+        totalOpen,
+      },
+    });
+    await fanOutOneShipOutboxEvent(discEvt, false);
+  }
 
   return {
     created,

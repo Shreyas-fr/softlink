@@ -2,6 +2,12 @@ import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from
 import type { FastifyInstance } from 'fastify';
 import type { Prisma } from '@prisma/client';
 import { z } from 'zod';
+import { ONESHIP_TWIN_EVENT_TYPES } from '../services/docIntelligence/digitalTwin/eventContracts.js';
+import {
+  buildOneShipDomainEvent,
+  fanOutOneShipOutboxEvent,
+  persistOneShipOutboxEvent,
+} from '../services/docIntelligence/digitalTwin/OneShipEventEmitter.js';
 
 const ISO_8601_DATETIME_REGEX =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:?\d{2})$/;
@@ -546,11 +552,30 @@ export async function oneshipWebhookPublicRoutes(server: FastifyInstance): Promi
             }
           }
 
-          return { integrationEvent, shipmentEvent };
+          const webhookEvt = buildOneShipDomainEvent({
+            eventName: ONESHIP_TWIN_EVENT_TYPES.WEBHOOK_RECEIVED,
+            orgId: shipment.orgId,
+            shipmentId: shipment.id,
+            sourceRevision: `integrationEvent:${integrationEvent.id}`,
+            actorId: null,
+            source: 'webhook',
+            payload: { integrationEventId: integrationEvent.id, eventType: normalizedEvent },
+          });
+          const webhookEvtPersisted = await persistOneShipOutboxEvent(tx, webhookEvt);
+
+          return { integrationEvent, shipmentEvent, webhookEvt, webhookEvtPersisted };
         });
 
+        await fanOutOneShipOutboxEvent(result.webhookEvt, result.webhookEvtPersisted);
+
         reply.code(201);
-        return { data: result, error: null };
+        return {
+          data: {
+            integrationEvent: result.integrationEvent,
+            shipmentEvent: result.shipmentEvent,
+          },
+          error: null,
+        };
       } catch (err: unknown) {
         const prismaCode = (err as { code?: string })?.code;
         if (prismaCode === 'P2002') {

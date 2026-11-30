@@ -16,6 +16,12 @@ import {
   evaluatePhase4Compliance,
   type ComplianceOverrideReference,
 } from '../services/docIntelligence/compliance/ComplianceEvaluator.js';
+import { ONESHIP_TWIN_EVENT_TYPES } from '../services/docIntelligence/digitalTwin/eventContracts.js';
+import {
+  buildOneShipDomainEvent,
+  fanOutOneShipOutboxEvent,
+  persistOneShipOutboxEvent,
+} from '../services/docIntelligence/digitalTwin/OneShipEventEmitter.js';
 import { extractDocumentSha256 } from './oneshipDocuments.js';
 
 const LOGISTICS_V1_DIFF_FIELDS = [
@@ -259,6 +265,16 @@ export async function oneshipCollaborationRoutes(server: FastifyInstance) {
       },
     });
 
+    const refEvt = buildOneShipDomainEvent({
+      eventName: ONESHIP_TWIN_EVENT_TYPES.EXTERNAL_REFERENCE_ADDED,
+      orgId: access.ownerOrgId,
+      shipmentId,
+      sourceRevision: `externalRef:${ref.id}`,
+      actorId: req.user?.sub ?? null,
+      payload: { refId: ref.id, refType: normalizedType, refValue: normalizedValue },
+    });
+    await fanOutOneShipOutboxEvent(refEvt, false);
+
     reply.code(201);
     return { data: ref, error: null };
   });
@@ -398,13 +414,25 @@ export async function oneshipCollaborationRoutes(server: FastifyInstance) {
         },
       });
 
-      return saved;
+      const inviteEvt = buildOneShipDomainEvent({
+        eventName: ONESHIP_TWIN_EVENT_TYPES.PARTNER_INVITED,
+        orgId: access.ownerOrgId,
+        shipmentId,
+        sourceRevision: `partner:${saved.id}:INVITED`,
+        actorId,
+        payload: { partnerId: saved.id, partnerOrgId: targetOrg.id, partnerRole },
+      });
+      const inviteEvtPersisted = await persistOneShipOutboxEvent(tx, inviteEvt);
+
+      return { saved, inviteEvt, inviteEvtPersisted };
     });
+
+    await fanOutOneShipOutboxEvent(partner.inviteEvt, partner.inviteEvtPersisted);
 
     reply.code(201);
     return {
       data: {
-        ...partner,
+        ...partner.saved,
         partnerOrgName: targetOrg.name,
       },
       error: null,
@@ -546,10 +574,22 @@ export async function oneshipCollaborationRoutes(server: FastifyInstance) {
         },
       });
 
-      return accepted;
+      const acceptEvt = buildOneShipDomainEvent({
+        eventName: ONESHIP_TWIN_EVENT_TYPES.PARTNER_ACCEPTED,
+        orgId: partner.orgId,
+        shipmentId: partner.shipmentId,
+        sourceRevision: `partner:${partner.id}:ACCEPTED`,
+        actorId,
+        payload: { partnerId: partner.id, partnerOrgId: callerOrgId, partnerRole: partner.partnerRole },
+      });
+      const acceptEvtPersisted = await persistOneShipOutboxEvent(tx, acceptEvt);
+
+      return { accepted, acceptEvt, acceptEvtPersisted };
     });
 
-    return { data: updated, error: null };
+    await fanOutOneShipOutboxEvent(updated.acceptEvt, updated.acceptEvtPersisted);
+
+    return { data: updated.accepted, error: null };
   });
 
   // 7. GET /api/v1/oneship/shipments/:shipmentId/discrepancies
@@ -792,10 +832,22 @@ export async function oneshipCollaborationRoutes(server: FastifyInstance) {
         },
       });
 
-      return saved;
+      const discEvt = buildOneShipDomainEvent({
+        eventName: ONESHIP_TWIN_EVENT_TYPES.DISCREPANCY_UPDATED,
+        orgId: access.ownerOrgId,
+        shipmentId: discrepancy.shipmentId,
+        sourceRevision: `discrepancy:${discrepancy.id}:${reviewStatus}`,
+        actorId,
+        payload: { discrepancyId: discrepancy.id, reviewStatus },
+      });
+      const discEvtPersisted = await persistOneShipOutboxEvent(tx, discEvt);
+
+      return { saved, discEvt, discEvtPersisted };
     });
 
-    return { data: updated, error: null };
+    await fanOutOneShipOutboxEvent(updated.discEvt, updated.discEvtPersisted);
+
+    return { data: updated.saved, error: null };
   });
 
   // 10. GET /api/v1/oneship/shipments/:shipmentId/tasks
@@ -1368,10 +1420,22 @@ export async function oneshipCollaborationRoutes(server: FastifyInstance) {
         },
       });
 
-      return updated;
+      const revokeEvt = buildOneShipDomainEvent({
+        eventName: ONESHIP_TWIN_EVENT_TYPES.PARTNER_REVOKED,
+        orgId: access.ownerOrgId,
+        shipmentId,
+        sourceRevision: `partner:${existing.id}:REVOKED`,
+        actorId,
+        payload: { partnerId: existing.id, partnerOrgId: existing.partnerOrgId },
+      });
+      const revokeEvtPersisted = await persistOneShipOutboxEvent(tx, revokeEvt);
+
+      return { updated, revokeEvt, revokeEvtPersisted };
     });
 
-    return { data: revoked, error: null };
+    await fanOutOneShipOutboxEvent(revoked.revokeEvt, revoked.revokeEvtPersisted);
+
+    return { data: revoked.updated, error: null };
   });
 
   // 15. PATCH /api/v1/oneship/tasks/:taskId
@@ -1510,10 +1574,22 @@ export async function oneshipCollaborationRoutes(server: FastifyInstance) {
         },
       });
 
-      return saved;
+      const taskEvt = buildOneShipDomainEvent({
+        eventName: ONESHIP_TWIN_EVENT_TYPES.TASK_UPDATED,
+        orgId: access.ownerOrgId,
+        shipmentId: issue.sourceEntityId!,
+        sourceRevision: `task:${issue.id}:${body.status ?? issue.status}:${now.toISOString()}`,
+        actorId,
+        payload: { taskId: issue.id, status: body.status ?? issue.status },
+      });
+      const taskEvtPersisted = await persistOneShipOutboxEvent(tx, taskEvt);
+
+      return { saved, taskEvt, taskEvtPersisted };
     });
 
-    return { data: updated, error: null };
+    await fanOutOneShipOutboxEvent(updated.taskEvt, updated.taskEvtPersisted);
+
+    return { data: updated.saved, error: null };
   });
 
   // 16. GET /api/v1/oneship/notifications
@@ -2786,13 +2862,30 @@ export async function oneshipCollaborationRoutes(server: FastifyInstance) {
         },
       });
 
-      return created;
+      const compEvt = buildOneShipDomainEvent({
+        eventName: ONESHIP_TWIN_EVENT_TYPES.COMPLIANCE_EVALUATED,
+        orgId: access.ownerOrgId,
+        shipmentId,
+        sourceRevision: `complianceSnapshot:${created.id}`,
+        actorId,
+        payload: {
+          snapshotId: created.id,
+          rulePackId: ctx.evaluation.rulePackId,
+          rulePackVersion: ctx.evaluation.rulePackVersion,
+          overallStatus: ctx.evaluation.overallStatus,
+        },
+      });
+      const compEvtPersisted = await persistOneShipOutboxEvent(tx, compEvt);
+
+      return { created, compEvt, compEvtPersisted };
     });
+
+    await fanOutOneShipOutboxEvent(snapshot.compEvt, snapshot.compEvtPersisted);
 
     reply.code(201);
     return {
       data: {
-        snapshot,
+        snapshot: snapshot.created,
         evaluation: ctx.evaluation,
       },
       error: null,
@@ -3000,11 +3093,23 @@ export async function oneshipCollaborationRoutes(server: FastifyInstance) {
         },
       });
 
-      return ov;
+      const ovEvt = buildOneShipDomainEvent({
+        eventName: ONESHIP_TWIN_EVENT_TYPES.COMPLIANCE_OVERRIDDEN,
+        orgId: access.ownerOrgId,
+        shipmentId,
+        sourceRevision: `complianceOverride:${ov.id}`,
+        actorId,
+        payload: { overrideId: ov.id, ruleId: originalFinding.ruleId, overrideDecision },
+      });
+      const ovEvtPersisted = await persistOneShipOutboxEvent(tx, ovEvt);
+
+      return { ov, ovEvt, ovEvtPersisted };
     });
 
+    await fanOutOneShipOutboxEvent(createdOverride.ovEvt, createdOverride.ovEvtPersisted);
+
     reply.code(201);
-    return { data: createdOverride, error: null };
+    return { data: createdOverride.ov, error: null };
   });
 
   // 29. GET /api/v1/oneship/shipments/:shipmentId/compliance/overrides

@@ -20,6 +20,12 @@ import {
 } from '../services/docIntelligence/shipmentAccess.js';
 import { scanDocumentBuffer } from '../services/docIntelligence/DocumentScannerService.js';
 import { checkAndRecordActorRateLimit } from '../services/docIntelligence/rateLimiter.js';
+import { ONESHIP_TWIN_EVENT_TYPES } from '../services/docIntelligence/digitalTwin/eventContracts.js';
+import {
+  buildOneShipDomainEvent,
+  fanOutOneShipOutboxEvent,
+  persistOneShipOutboxEvent,
+} from '../services/docIntelligence/digitalTwin/OneShipEventEmitter.js';
 
 export const DEFAULT_APPROVAL_MATRIX_CONFIG: Readonly<
   Record<string, { requiredReviewerRoles: readonly string[]; minimumApprovals: number }>
@@ -336,14 +342,25 @@ export async function oneshipDocumentRoutes(server: FastifyInstance) {
           },
         });
 
-        return createdVersion;
+        const qEvt = buildOneShipDomainEvent({
+          eventName: ONESHIP_TWIN_EVENT_TYPES.DOCUMENT_QUARANTINED,
+          orgId: ownerOrgId,
+          shipmentId,
+          sourceRevision: `documentVersion:${createdVersion.id}:v${createdVersion.version}`,
+          actorId: uploadedBy,
+          payload: { documentVersionId: createdVersion.id, documentType, threats: scanResult.threats },
+        });
+        const qPersisted = await persistOneShipOutboxEvent(tx, qEvt);
+        return { createdVersion, qEvt, qPersisted };
       });
+
+      await fanOutOneShipOutboxEvent(quarantinedVersion.qEvt, quarantinedVersion.qPersisted);
 
       reply.code(422);
       return {
         data: {
           quarantined: true,
-          documentVersionId: quarantinedVersion.id,
+          documentVersionId: quarantinedVersion.createdVersion.id,
           threats: scanResult.threats,
         },
         error: 'Document quarantined by security scanner',
@@ -352,7 +369,7 @@ export async function oneshipDocumentRoutes(server: FastifyInstance) {
 
     const correlationId = randomUUID();
 
-    const { documentVersion, job } = await server.prisma.$transaction(async (tx) => {
+    const { documentVersion, job, uploadEvt, uploadEvtPersisted } = await server.prisma.$transaction(async (tx) => {
       const attachment = await tx.attachment.create({
         data: {
           orgId: ownerOrgId,
@@ -470,8 +487,21 @@ export async function oneshipDocumentRoutes(server: FastifyInstance) {
         },
       });
 
-      return { documentVersion: createdVersion, job: createdJob };
+      const uploadEvt = buildOneShipDomainEvent({
+        eventName: ONESHIP_TWIN_EVENT_TYPES.DOCUMENT_UPLOADED,
+        orgId: ownerOrgId,
+        shipmentId,
+        sourceRevision: `documentVersion:${createdVersion.id}:v${createdVersion.version}`,
+        actorId: uploadedBy,
+        correlationId,
+        payload: { documentVersionId: createdVersion.id, documentType, version: createdVersion.version },
+      });
+      const uploadEvtPersisted = await persistOneShipOutboxEvent(tx, uploadEvt);
+
+      return { documentVersion: createdVersion, job: createdJob, uploadEvt, uploadEvtPersisted };
     });
+
+    await fanOutOneShipOutboxEvent(uploadEvt, uploadEvtPersisted);
 
     // Enqueue async extraction job via IQueueAdapter (outside DB transaction)
     try {
@@ -844,12 +874,24 @@ export async function oneshipDocumentRoutes(server: FastifyInstance) {
         }
       }
 
-      return updated;
+      const verifyEvt = buildOneShipDomainEvent({
+        eventName: ONESHIP_TWIN_EVENT_TYPES.DOCUMENT_VERIFIED,
+        orgId: access.ownerOrgId,
+        shipmentId: docVersion.shipmentId,
+        sourceRevision: `documentVersion:${docVersion.id}:${status}:${now.toISOString()}`,
+        actorId,
+        payload: { documentVersionId: docVersion.id, approvalStatus: status, verificationStatus: nextVerificationStatus },
+      });
+      const verifyEvtPersisted = await persistOneShipOutboxEvent(tx, verifyEvt);
+
+      return { updated, verifyEvt, verifyEvtPersisted };
     });
+
+    await fanOutOneShipOutboxEvent(updatedVersion.verifyEvt, updatedVersion.verifyEvtPersisted);
 
     return {
       data: {
-        ...updatedVersion,
+        ...updatedVersion.updated,
         notes: trimmedNotes || null,
         approvalDeadline: normalizedDeadline,
         verificationStatus: nextVerificationStatus,
