@@ -723,3 +723,528 @@ export function formatTimestamp(ts?: string | null): string {
     minute: '2-digit',
   });
 }
+
+// ============================================================================
+// Phase 5 — Shipment Digital Twin Types
+// ============================================================================
+
+export interface OneShipTwinProvenance {
+  sourceEntity: string;
+  sourceRecordIds: string[];
+  sourceRevision: string | null;
+  sourceUpdatedAt: string | null;
+  verificationStatus: string;
+  derivationMethod: string;
+  dataClass: string;
+}
+
+export interface OneShipTwinExternalRef {
+  id: string;
+  refType: string;
+  refValue: string;
+  source: string | null;
+}
+
+export interface OneShipTwinDocumentSlot {
+  documentGroupId: string;
+  documentType: string;
+  latestVersionId: string;
+  latestVersion: number;
+  versionCount: number;
+  fileName: string | null;
+  sha256: string | null;
+  approvalStatus: string;
+  verificationStatus: string;
+  latestJobStatus: string | null;
+  uploadedByOrgId: string;
+  updatedAt: string;
+}
+
+export interface OneShipTwinExtractionRecord {
+  extractionId: string;
+  documentVersionId: string;
+  documentType: string;
+  version: number;
+  schemaVersion: string;
+  model: string | null;
+  isCachedFallback: boolean;
+  dataOrigin: 'HUMAN_VERIFIED' | 'AI_UNVERIFIED' | 'CACHED_FALLBACK' | string;
+  verificationStatus: string;
+  verifiedBy: string | null;
+  verifiedAt: string | null;
+  fields: Record<string, unknown>;
+}
+
+export interface OneShipTwinPartner {
+  id: string;
+  partnerOrgId: string;
+  partnerOrgName: string | null;
+  role: string;
+  status: string;
+  acceptedAt: string | null;
+  hasInvitedEmail?: boolean;
+}
+
+export interface OneShipTwinDiscrepancy {
+  id: string;
+  fieldName: string;
+  discrepancyType: string;
+  severity: string;
+  reviewStatus: string;
+  valueA: string | null;
+  valueB: string | null;
+  valueShipment: string | null;
+  correctionTaskId: string | null;
+  resolvedBy: string | null;
+  resolvedAt: string | null;
+}
+
+export interface OneShipTwinTask {
+  id: string;
+  title: string;
+  status: string;
+  priority: string;
+  assigneeName: string | null;
+  dueDate: string | null;
+  updatedAt: string;
+}
+
+export interface OneShipTwinMilestoneConflict {
+  eventId?: string;
+  eventType?: string;
+  source?: string;
+  reason?: string;
+  occurredAt?: string;
+}
+
+export interface OneShipCanonicalDigitalTwin {
+  orgId: string;
+  shipmentId: string;
+  twinSchemaVersion: string;
+  lastSourceUpdatedAt: string | null;
+  identity: {
+    reference: string;
+    status: string;
+    corridor: string;
+    trackingNumber: string | null;
+    pickupDate: string | null;
+    deliveryDate: string | null;
+    origin: { name?: string | null; city?: string | null; country?: string | null; iso2?: string | null } | null;
+    destination: { name?: string | null; city?: string | null; country?: string | null; iso2?: string | null } | null;
+    externalReferences: OneShipTwinExternalRef[];
+    provenance: OneShipTwinProvenance;
+  };
+  participants: {
+    ownerOrgId?: string;
+    ownerOrgName?: string | null;
+    partners: OneShipTwinPartner[];
+    provenance: OneShipTwinProvenance;
+  };
+  documents: {
+    totalVersions: number;
+    activeCount: number;
+    verifiedCount: number;
+    quarantinedCount: number;
+    slots: OneShipTwinDocumentSlot[];
+    provenance: OneShipTwinProvenance;
+  };
+  extractions: {
+    completedCount: number;
+    aiUnverifiedCount: number;
+    humanVerifiedCount: number;
+    cachedFallbackCount: number;
+    records: OneShipTwinExtractionRecord[];
+    provenance: OneShipTwinProvenance;
+  };
+  approvals: {
+    approvedCount: number;
+    pendingCount: number;
+    rejectedCount: number;
+    changesRequestedCount: number;
+    quarantinedCount: number;
+    decisions: Array<{
+      documentVersionId: string;
+      documentType: string;
+      version: number;
+      approvalStatus: string;
+      approvedBy: string | null;
+      approvedAt: string | null;
+    }>;
+    provenance: OneShipTwinProvenance;
+  };
+  discrepancies: {
+    openCount?: number;
+    resolvedCount?: number;
+    items: OneShipTwinDiscrepancy[];
+    provenance: OneShipTwinProvenance;
+  };
+  compliance: {
+    overallStatus: string;
+    complianceScore: number;
+    rulePackId: string | null;
+    rulePackVersion?: string | null;
+    disclaimer?: string | null;
+    overrideCount?: number;
+    snapshots?: Array<{
+      id: string;
+      rulePackId: string;
+      rulePackVersion: string;
+      overallStatus: string;
+      complianceScore: number;
+      evaluatedAt: string;
+    }>;
+    overrides?: Array<{
+      id: string;
+      ruleCode: string;
+      justification: string;
+      actorId?: string | null;
+      createdAt: string;
+    }>;
+    provenance: OneShipTwinProvenance;
+  };
+  tasks: {
+    openCount?: number;
+    resolvedCount?: number;
+    items: OneShipTwinTask[];
+    provenance: OneShipTwinProvenance;
+  };
+  milestonesAndEvents: {
+    currentMilestone: string | null;
+    conflictStatus: string;
+    conflictingEventCount: number;
+    lastExternalEventAt: string | null;
+    conflicts: OneShipTwinMilestoneConflict[];
+    recentEvents: Array<{
+      id: string;
+      eventType: string;
+      description: string | null;
+      source: string;
+      eventTime: string;
+    }>;
+    provenance: OneShipTwinProvenance;
+  };
+  operationsAndAudit: {
+    readinessScore: number;
+    readinessStatus: string;
+    operationalHealth: string;
+    auditEventCount: number;
+    recentAuditSummary: Array<{
+      id: string;
+      action: string;
+      entityType: string;
+      createdAt: string;
+    }>;
+    provenance: OneShipTwinProvenance;
+  };
+}
+
+export interface OneShipDigitalTwinResponse {
+  shipmentId: string;
+  twinVersion: number;
+  twinSchemaVersion: string;
+  stateHashSha256: string;
+  lastEventId: string | null;
+  lastTriggerType: string | null;
+  projectedAt: string;
+  lastSourceUpdatedAt: string | null;
+  isStale: boolean;
+  projectionStatus: 'UP_TO_DATE' | 'STALE';
+  accessRole: string;
+  redactionApplied: boolean;
+  redactedFields: string[];
+  twin: OneShipCanonicalDigitalTwin;
+}
+
+export interface OneShipTwinCheckpointItem {
+  id: string;
+  twinVersion: number;
+  twinSchemaVersion: string;
+  triggerEventId: string | null;
+  triggerEventType: string;
+  provenance: Record<string, unknown> | null;
+  stateHashSha256: string;
+  diffSummary: { changedDomains?: string[]; identical?: boolean } | null;
+  retentionUntil: string | null;
+  createdAt: string;
+}
+
+export interface OneShipTwinDiffResponse {
+  shipmentId: string;
+  accessRole: string;
+  redactionApplied: boolean;
+  fromVersion: number;
+  toVersion: number;
+  fromHash: string;
+  toHash: string;
+  identical: boolean;
+  changedDomains: string[];
+  changes: Array<{
+    domain: string;
+    beforeHash: string;
+    afterHash: string;
+    summary: string;
+  }>;
+}
+
+// ============================================================================
+// Phase 5 — Shipment Digital Twin Types
+// ============================================================================
+
+export interface OneShipTwinProvenance {
+  sourceEntity: string;
+  sourceRecordIds: string[];
+  sourceRevision: string | null;
+  sourceUpdatedAt: string | null;
+  verificationStatus: string;
+  derivationMethod: string;
+  dataClass: string;
+}
+
+export interface OneShipTwinExternalRef {
+  id: string;
+  refType: string;
+  refValue: string;
+  source: string | null;
+}
+
+export interface OneShipTwinDocumentSlot {
+  documentGroupId: string;
+  documentType: string;
+  latestVersionId: string;
+  latestVersion: number;
+  versionCount: number;
+  fileName: string | null;
+  sha256: string | null;
+  approvalStatus: string;
+  verificationStatus: string;
+  latestJobStatus: string | null;
+  uploadedByOrgId: string;
+  updatedAt: string;
+}
+
+export interface OneShipTwinExtractionRecord {
+  extractionId: string;
+  documentVersionId: string;
+  documentType: string;
+  version: number;
+  schemaVersion: string;
+  model: string | null;
+  isCachedFallback: boolean;
+  dataOrigin: 'HUMAN_VERIFIED' | 'AI_UNVERIFIED' | 'CACHED_FALLBACK' | string;
+  verificationStatus: string;
+  verifiedBy: string | null;
+  verifiedAt: string | null;
+  fields: Record<string, unknown>;
+}
+
+export interface OneShipTwinPartner {
+  id: string;
+  partnerOrgId: string;
+  partnerOrgName: string | null;
+  role: string;
+  status: string;
+  acceptedAt: string | null;
+  hasInvitedEmail?: boolean;
+}
+
+export interface OneShipTwinDiscrepancy {
+  id: string;
+  fieldName: string;
+  discrepancyType: string;
+  severity: string;
+  reviewStatus: string;
+  valueA: string | null;
+  valueB: string | null;
+  valueShipment: string | null;
+  correctionTaskId: string | null;
+  resolvedBy: string | null;
+  resolvedAt: string | null;
+}
+
+export interface OneShipTwinTask {
+  id: string;
+  title: string;
+  status: string;
+  priority: string;
+  assigneeName: string | null;
+  dueDate: string | null;
+  updatedAt: string;
+}
+
+export interface OneShipTwinMilestoneConflict {
+  eventId?: string;
+  eventType?: string;
+  source?: string;
+  reason?: string;
+  occurredAt?: string;
+}
+
+export interface OneShipCanonicalDigitalTwin {
+  orgId: string;
+  shipmentId: string;
+  twinSchemaVersion: string;
+  lastSourceUpdatedAt: string | null;
+  identity: {
+    reference: string;
+    status: string;
+    corridor: string;
+    trackingNumber: string | null;
+    pickupDate: string | null;
+    deliveryDate: string | null;
+    origin: { name?: string | null; city?: string | null; country?: string | null; iso2?: string | null } | null;
+    destination: { name?: string | null; city?: string | null; country?: string | null; iso2?: string | null } | null;
+    externalReferences: OneShipTwinExternalRef[];
+    provenance: OneShipTwinProvenance;
+  };
+  participants: {
+    ownerOrgId?: string;
+    ownerOrgName?: string | null;
+    partners: OneShipTwinPartner[];
+    provenance: OneShipTwinProvenance;
+  };
+  documents: {
+    totalVersions: number;
+    activeCount: number;
+    verifiedCount: number;
+    quarantinedCount: number;
+    slots: OneShipTwinDocumentSlot[];
+    provenance: OneShipTwinProvenance;
+  };
+  extractions: {
+    completedCount: number;
+    aiUnverifiedCount: number;
+    humanVerifiedCount: number;
+    cachedFallbackCount: number;
+    records: OneShipTwinExtractionRecord[];
+    provenance: OneShipTwinProvenance;
+  };
+  approvals: {
+    approvedCount: number;
+    pendingCount: number;
+    rejectedCount: number;
+    changesRequestedCount: number;
+    quarantinedCount: number;
+    decisions: Array<{
+      documentVersionId: string;
+      documentType: string;
+      version: number;
+      approvalStatus: string;
+      approvedBy: string | null;
+      approvedAt: string | null;
+    }>;
+    provenance: OneShipTwinProvenance;
+  };
+  discrepancies: {
+    openCount?: number;
+    resolvedCount?: number;
+    items: OneShipTwinDiscrepancy[];
+    provenance: OneShipTwinProvenance;
+  };
+  compliance: {
+    overallStatus: string;
+    complianceScore: number;
+    rulePackId: string | null;
+    rulePackVersion?: string | null;
+    disclaimer?: string | null;
+    overrideCount?: number;
+    snapshots?: Array<{
+      id: string;
+      rulePackId: string;
+      rulePackVersion: string;
+      overallStatus: string;
+      complianceScore: number;
+      evaluatedAt: string;
+    }>;
+    overrides?: Array<{
+      id: string;
+      ruleCode: string;
+      justification: string;
+      actorId?: string | null;
+      createdAt: string;
+    }>;
+    provenance: OneShipTwinProvenance;
+  };
+  tasks: {
+    openCount?: number;
+    resolvedCount?: number;
+    items: OneShipTwinTask[];
+    provenance: OneShipTwinProvenance;
+  };
+  milestonesAndEvents: {
+    currentMilestone: string | null;
+    conflictStatus: string;
+    conflictingEventCount: number;
+    lastExternalEventAt: string | null;
+    conflicts: OneShipTwinMilestoneConflict[];
+    recentEvents: Array<{
+      id: string;
+      eventType: string;
+      description: string | null;
+      source: string;
+      eventTime: string;
+    }>;
+    provenance: OneShipTwinProvenance;
+  };
+  operationsAndAudit: {
+    readinessScore: number;
+    readinessStatus: string;
+    operationalHealth: string;
+    auditEventCount: number;
+    recentAuditSummary: Array<{
+      id: string;
+      action: string;
+      entityType: string;
+      createdAt: string;
+    }>;
+    provenance: OneShipTwinProvenance;
+  };
+}
+
+export interface OneShipDigitalTwinResponse {
+  shipmentId: string;
+  twinVersion: number;
+  twinSchemaVersion: string;
+  stateHashSha256: string;
+  lastEventId: string | null;
+  lastTriggerType: string | null;
+  projectedAt: string;
+  lastSourceUpdatedAt: string | null;
+  isStale: boolean;
+  projectionStatus: 'UP_TO_DATE' | 'STALE';
+  accessRole: string;
+  redactionApplied: boolean;
+  redactedFields: string[];
+  twin: OneShipCanonicalDigitalTwin;
+}
+
+export interface OneShipTwinCheckpointItem {
+  id: string;
+  twinVersion: number;
+  twinSchemaVersion: string;
+  triggerEventId: string | null;
+  triggerEventType: string;
+  provenance: Record<string, unknown> | null;
+  stateHashSha256: string;
+  diffSummary: { changedDomains?: string[]; identical?: boolean } | null;
+  retentionUntil: string | null;
+  createdAt: string;
+}
+
+export interface OneShipTwinDiffResponse {
+  shipmentId: string;
+  accessRole: string;
+  redactionApplied: boolean;
+  fromVersion: number;
+  toVersion: number;
+  fromHash: string;
+  toHash: string;
+  identical: boolean;
+  changedDomains: string[];
+  changes: Array<{
+    domain: string;
+    beforeHash: string;
+    afterHash: string;
+    summary: string;
+  }>;
+}
+

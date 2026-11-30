@@ -6,6 +6,7 @@ import {
   Download,
   FileText,
   Handshake,
+  Layers,
   Loader2,
   ShieldAlert,
   Sparkles,
@@ -23,6 +24,7 @@ import { OneShipTasksTimelineTab } from './OneShipTasksTimelineTab';
 import { OneShipPartnersTab } from './OneShipPartnersTab';
 import { OneShipReadinessCard } from './OneShipReadinessCard';
 import { OneShipAssistantTab } from './OneShipAssistantTab';
+import { OneShipDigitalTwinTab } from './OneShipDigitalTwinTab';
 import { OneShipShipmentSummary, formatPartnerRole } from './types';
 
 interface OneShipShipmentPanelProps {
@@ -34,9 +36,13 @@ const UPLOAD_ROLES = new Set([...FULL_COLLAB_ROLES, 'TRANSPORTER']);
 
 export function OneShipShipmentPanel({ shipmentId }: OneShipShipmentPanelProps) {
   const [subTab, setSubTab] = useState<
-    'documents' | 'discrepancies' | 'tasks' | 'partners' | 'assistant'
+    'twin' | 'documents' | 'discrepancies' | 'tasks' | 'partners' | 'assistant'
   >('documents');
   const [summary, setSummary] = useState<OneShipShipmentSummary | null>(null);
+  const [twinPulse, setTwinPulse] = useState<{
+    twinVersion: number;
+    isStale: boolean;
+  } | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
@@ -44,12 +50,24 @@ export function OneShipShipmentPanel({ shipmentId }: OneShipShipmentPanelProps) 
 
   const loadSummary = useCallback(async () => {
     try {
-      const res = await fetch(`${API_URL}/api/v1/oneship/shipments/${shipmentId}`);
+      const [res, twinRes] = await Promise.all([
+        fetch(`${API_URL}/api/v1/oneship/shipments/${shipmentId}`),
+        fetch(`${API_URL}/api/v1/oneship/shipments/${shipmentId}/twin`).catch(() => null),
+      ]);
       const json = await res.json();
       if (!res.ok || json.error) {
         throw new Error(json.error || 'Failed to load OneShip shipment context');
       }
       setSummary(json.data);
+      if (twinRes && twinRes.ok) {
+        const twinJson = await twinRes.json().catch(() => null);
+        if (twinJson?.data?.twinVersion) {
+          setTwinPulse({
+            twinVersion: twinJson.data.twinVersion,
+            isStale: Boolean(twinJson.data.isStale),
+          });
+        }
+      }
       setError(null);
     } catch (err: any) {
       setError(err?.message || 'Failed to load OneShip shipment context');
@@ -159,6 +177,23 @@ export function OneShipShipmentPanel({ shipmentId }: OneShipShipmentPanelProps) 
                 Owner: <span className="font-medium text-foreground">{summary.ownerOrgName}</span>
               </span>
             )}
+            {twinPulse && (
+              <button
+                type="button"
+                onClick={() => setSubTab('twin')}
+                className="inline-flex items-center"
+                title="Open Shipment Digital Twin"
+              >
+                <Badge
+                  variant={twinPulse.isStale ? 'warning' : 'success'}
+                  className="cursor-pointer gap-1 text-[11px]"
+                  data-testid="twin-pulse-badge"
+                >
+                  <Layers className="h-3 w-3" />
+                  Twin v{twinPulse.twinVersion} • {twinPulse.isStale ? 'Stale' : 'Live'}
+                </Badge>
+              </button>
+            )}
           </div>
           <Button
             variant="outline"
@@ -191,10 +226,19 @@ export function OneShipShipmentPanel({ shipmentId }: OneShipShipmentPanelProps) 
       <Tabs
         value={subTab}
         onValueChange={(v) =>
-          setSubTab(v as 'documents' | 'discrepancies' | 'tasks' | 'partners' | 'assistant')
+          setSubTab(v as 'twin' | 'documents' | 'discrepancies' | 'tasks' | 'partners' | 'assistant')
         }
       >
         <TabsList className="flex w-full justify-start overflow-x-auto">
+          <TabsTrigger value="twin" className="gap-1.5" data-testid="oneship-tab-twin">
+            <Layers className="h-3.5 w-3.5" />
+            Digital Twin
+            {twinPulse && (
+              <Badge variant="secondary" className="ml-1 px-1.5 py-0 text-[10px]">
+                v{twinPulse.twinVersion}
+              </Badge>
+            )}
+          </TabsTrigger>
           <TabsTrigger value="documents" className="gap-1.5">
             <FileText className="h-3.5 w-3.5" />
             Documents &amp; AI
@@ -231,6 +275,18 @@ export function OneShipShipmentPanel({ shipmentId }: OneShipShipmentPanelProps) 
             AI Assistant
           </TabsTrigger>
         </TabsList>
+
+        <TabsContent value="twin" className="mt-4">
+          <OneShipDigitalTwinTab
+            shipmentId={shipmentId}
+            isOwner={isOwner}
+            refreshKey={refreshKey}
+            onOpenDocumentsTab={() => setSubTab('documents')}
+            onOpenDiscrepanciesTab={() => setSubTab('discrepancies')}
+            onOpenTasksTab={() => setSubTab('tasks')}
+            onTwinReconciled={triggerRefresh}
+          />
+        </TabsContent>
 
         <TabsContent value="documents" className="mt-4">
           <OneShipDocumentsTab
