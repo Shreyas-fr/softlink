@@ -51,16 +51,19 @@ interface Shipment {
   createdAt?: string;
 }
 
-interface SharedShipment {
-  shipmentId?: string;
-  id?: string;
+interface OneShipShipmentRow {
+  id: string;
   reference?: string;
   status?: string;
-  partnerRole?: string;
-  ownerOrgName?: string;
-  originCity?: string;
-  destinationCity?: string;
+  accessRole?: string;
+  isOwner?: boolean;
+  origin?: { city?: string; country?: string; name?: string };
+  destination?: { city?: string; country?: string; name?: string };
+  customer?: { name?: string };
+  partners?: Array<{ id: string; status: string; partnerRole: string }>;
+  _count?: { documentVersions?: number; documentDiscrepancies?: number };
   updatedAt?: string;
+  createdAt?: string;
 }
 
 interface Issue {
@@ -133,7 +136,7 @@ export default function VNextDashboard() {
   const navigate = useNavigate();
   const { user, hasPermission } = useCurrentUser();
   const [shipments, setShipments] = useState<Shipment[]>([]);
-  const [sharedShipments, setSharedShipments] = useState<SharedShipment[]>([]);
+  const [oneShipShipments, setOneShipShipments] = useState<OneShipShipmentRow[]>([]);
   const [issues, setIssues] = useState<Issue[]>([]);
   const [slaSummary, setSlaSummary] = useState<SlaSummary | null>(null);
   const [recentAudits, setRecentAudits] = useState<AuditEntry[]>([]);
@@ -145,9 +148,9 @@ export default function VNextDashboard() {
     let cancelled = false;
     async function load() {
       try {
-        const [shipRes, sharedRes, issuesRes, slaRes, secRes] = await Promise.all([
+        const [shipRes, oneShipRes, issuesRes, slaRes, secRes] = await Promise.all([
           fetch(`${API_URL}/api/v1/shipments`),
-          fetch(`${API_URL}/api/v1/oneship/shared-shipments`).catch(() => null),
+          fetch(`${API_URL}/api/v1/oneship/shipments`).catch(() => null),
           fetch(`${API_URL}/api/v1/issues?status=open`).catch(() => null),
           fetch(`${API_URL}/api/v1/sla/summary`).catch(() => null),
           fetch(`${API_URL}/api/v1/oneship/security/overview`).catch(() => null),
@@ -157,9 +160,9 @@ export default function VNextDashboard() {
           const j = await shipRes.json();
           setShipments(Array.isArray(j.data) ? j.data : []);
         }
-        if (!cancelled && sharedRes && sharedRes.ok) {
-          const j = await sharedRes.json();
-          setSharedShipments(Array.isArray(j.data) ? j.data : []);
+        if (!cancelled && oneShipRes && oneShipRes.ok) {
+          const j = await oneShipRes.json();
+          setOneShipShipments(Array.isArray(j.data) ? j.data : []);
         }
         if (!cancelled && issuesRes && issuesRes.ok) {
           const j = await issuesRes.json();
@@ -188,7 +191,7 @@ export default function VNextDashboard() {
     };
   }, []);
 
-  // Merge owned + shared shipments for unified portfolio visibility
+  // Merge OneShip multi-org shipments + TMS shipments for unified portfolio visibility
   const portfolioRows = React.useMemo(() => {
     const map = new Map<
       string,
@@ -200,11 +203,29 @@ export default function VNextDashboard() {
         counterparty: string;
         role: string;
         status: string;
+        openDiscrepancies: number;
+        documentVersions: number;
         updatedAt?: string;
       }
     >();
 
+    for (const sh of oneShipShipments) {
+      map.set(sh.id, {
+        id: sh.id,
+        reference: sh.reference || sh.id.slice(0, 8),
+        origin: sh.origin?.city || sh.origin?.name || 'Origin',
+        destination: sh.destination?.city || sh.destination?.name || 'Destination',
+        counterparty: sh.customer?.name || 'Multi-Org Workspace',
+        role: sh.accessRole || (sh.isOwner ? 'OWNER' : 'PARTNER'),
+        status: sh.status || 'in_progress',
+        openDiscrepancies: sh._count?.documentDiscrepancies ?? 0,
+        documentVersions: sh._count?.documentVersions ?? 0,
+        updatedAt: sh.updatedAt || sh.createdAt,
+      });
+    }
+
     for (const s of shipments) {
+      if (map.has(s.id)) continue;
       map.set(s.id, {
         id: s.id,
         reference: s.reference || s.referenceNumber || s.id.slice(0, 8),
@@ -213,33 +234,26 @@ export default function VNextDashboard() {
         counterparty: s.customer?.name || 'Owned Organization',
         role: 'OWNER',
         status: s.status || 'in_progress',
+        openDiscrepancies: 0,
+        documentVersions: 0,
         updatedAt: s.updatedAt || s.createdAt,
-      });
-    }
-
-    for (const sh of sharedShipments) {
-      const id = sh.shipmentId || sh.id;
-      if (!id || map.has(id)) continue;
-      map.set(id, {
-        id,
-        reference: sh.reference || id.slice(0, 8),
-        origin: sh.originCity || 'Origin',
-        destination: sh.destinationCity || 'Destination',
-        counterparty: sh.ownerOrgName || 'Partner Org',
-        role: sh.partnerRole || 'PARTNER',
-        status: sh.status || 'in_progress',
-        updatedAt: sh.updatedAt,
       });
     }
 
     return Array.from(map.values()).sort(
       (a, b) => new Date(b.updatedAt || 0).getTime() - new Date(a.updatedAt || 0).getTime(),
     );
-  }, [shipments, sharedShipments]);
+  }, [shipments, oneShipShipments]);
 
   const activeCount = portfolioRows.filter(
     r => r.status !== 'complete' && r.status !== 'archived' && r.status !== 'delivered',
   ).length;
+  const totalOpenDiscrepancies = portfolioRows.reduce((sum, r) => sum + r.openDiscrepancies, 0);
+  const totalConnectedPartners = oneShipShipments.reduce(
+    (sum, s) => sum + (s.partners?.filter(p => p.status === 'ACCEPTED').length ?? 0),
+    0,
+  );
+  const totalExceptions = Math.max(issues.length, totalOpenDiscrepancies);
   const highPriorityIssues = issues.filter(i => i.priority === 'high' || i.priority === 'critical');
   const breachedOrWarningSla = (slaSummary?.breached ?? 0) + (slaSummary?.warning ?? 0);
   const canCreateShipment = hasPermission('shipments:write') || hasPermission('*');
@@ -305,23 +319,25 @@ export default function VNextDashboard() {
           onClick={() => navigate('/shipments')}
         />
         <KpiMetricTile
-          label="Multi-Org Shared"
-          value={loading ? '—' : sharedShipments.length}
-          sublabel="Cross-organization workspaces"
+          label="Connected Partners"
+          value={loading ? '—' : totalConnectedPartners}
+          sublabel="Accepted cross-org partners"
           icon={Handshake}
           tone="neutral"
           onClick={() => navigate('/shipments')}
         />
         <KpiMetricTile
-          label="Open Exceptions"
-          value={loading ? '—' : issues.length}
+          label="Open Discrepancies"
+          value={loading ? '—' : totalExceptions}
           sublabel={
-            highPriorityIssues.length > 0
-              ? `${highPriorityIssues.length} high/critical priority`
-              : 'No critical escalations'
+            totalOpenDiscrepancies > 0
+              ? `${totalOpenDiscrepancies} document mismatch(es) open`
+              : highPriorityIssues.length > 0
+                ? `${highPriorityIssues.length} high/critical priority`
+                : 'No open mismatches'
           }
           icon={ShieldAlert}
-          tone={issues.length > 0 ? 'warning' : 'success'}
+          tone={totalExceptions > 0 ? 'warning' : 'success'}
           onClick={() => navigate('/triage/board')}
         />
         <KpiMetricTile
@@ -388,6 +404,7 @@ export default function VNextDashboard() {
               />
             </div>
           ) : (
+            <div className="overflow-x-auto">
             <Table>
               <TableHeader>
                 <TableRow className="border-border/70 bg-elevated/40 hover:bg-elevated/40">
@@ -448,6 +465,7 @@ export default function VNextDashboard() {
                 })}
               </TableBody>
             </Table>
+            </div>
           )}
         </SectionPanel>
 

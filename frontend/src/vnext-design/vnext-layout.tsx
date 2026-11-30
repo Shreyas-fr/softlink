@@ -549,11 +549,12 @@ function buildBreadcrumbs(pathname: string): Array<{ label: string; to?: string 
   let acc = '';
   parts.forEach((seg, idx) => {
     acc += `/${seg}`;
+    if (seg === 'oneship') return; // Root breadcrumb already shows "OneShip"
     const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(seg);
     const label = isUuid ? `Record ${seg.slice(0, 8)}` : map[seg] || seg.replace(/-/g, ' ');
     crumbs.push({
       label,
-      to: idx < parts.length - 1 && seg !== 'oneship' ? acc : undefined,
+      to: idx < parts.length - 1 ? acc : undefined,
     });
   });
   return crumbs;
@@ -739,7 +740,7 @@ export default function VNextLayout() {
       )}
 
       {/* Main column */}
-      <div className="flex min-h-screen min-w-0 flex-1 flex-col">
+      <div className="flex min-h-screen min-w-0 flex-1 flex-col overflow-x-hidden">
         <header className="sticky top-0 z-20 flex h-14 items-center justify-between gap-3 border-b border-border/80 bg-background/85 px-4 backdrop-blur-md md:px-6 print:hidden">
           <div className="flex min-w-0 items-center gap-3">
             <button
