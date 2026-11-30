@@ -617,22 +617,26 @@ model CustomFieldAudit {
 // ============================================================
 
 model DomainEventLog {
-  id         String   @id
-  type       String // "shipment.status_changed", "order.created", etc.
-  timestamp  String // ISO-8601 when the event occurred
-  orgId      String // Organization scope
-  actorId    String? // User or system that caused the event
-  entityType String // "shipment", "order", "carrier", etc.
-  entityId   String // PK of the changed entity
-  payload    Json // Event-specific data
-  metadata   Json // correlationId, causationId, source, schemaVersion
-  createdAt  DateTime @default(now())
+  id                String    @id
+  type              String // "shipment.status_changed", "order.created", etc.
+  timestamp         String // ISO-8601 when the event occurred
+  orgId             String // Organization scope
+  actorId           String? // User or system that caused the event
+  entityType        String // "shipment", "order", "carrier", etc.
+  entityId          String // PK of the changed entity
+  payload           Json // Event-specific data
+  metadata          Json // correlationId, causationId, source, schemaVersion
+  dispatchedAt      DateTime? // Stamped ONLY after durable queue publication succeeds
+  dispatchClaimedAt DateTime? // Atomic relay worker lease timestamp
+  dispatchAttempts  Int       @default(0)
+  createdAt         DateTime  @default(now())
 
   @@index([type])
   @@index([entityType, entityId])
   @@index([orgId])
   @@index([timestamp])
   @@index([createdAt])
+  @@index([dispatchedAt, createdAt])
 }
 
 // ============================================================
