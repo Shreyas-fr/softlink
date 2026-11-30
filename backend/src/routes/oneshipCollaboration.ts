@@ -244,36 +244,40 @@ export async function oneshipCollaborationRoutes(server: FastifyInstance) {
     const normalizedType = refType.trim().toUpperCase();
     const normalizedValue = refValue.trim();
 
-    const ref = await server.prisma.shipmentExternalReference.upsert({
-      where: {
-        orgId_refType_refValue: {
+    const { ref, refEvt, refEvtPersisted } = await server.prisma.$transaction(async (tx) => {
+      const upserted = await tx.shipmentExternalReference.upsert({
+        where: {
+          orgId_refType_refValue: {
+            orgId: access.ownerOrgId,
+            refType: normalizedType,
+            refValue: normalizedValue,
+          },
+        },
+        create: {
           orgId: access.ownerOrgId,
+          shipmentId,
           refType: normalizedType,
           refValue: normalizedValue,
+          source: source?.trim() || null,
         },
-      },
-      create: {
+        update: {
+          shipmentId,
+          source: source?.trim() || null,
+        },
+      });
+
+      const evt = buildOneShipDomainEvent({
+        eventName: ONESHIP_TWIN_EVENT_TYPES.EXTERNAL_REFERENCE_ADDED,
         orgId: access.ownerOrgId,
         shipmentId,
-        refType: normalizedType,
-        refValue: normalizedValue,
-        source: source?.trim() || null,
-      },
-      update: {
-        shipmentId,
-        source: source?.trim() || null,
-      },
+        sourceRevision: `externalRef:${upserted.id}`,
+        actorId: req.user?.sub ?? null,
+        payload: { refId: upserted.id, refType: normalizedType, refValue: normalizedValue },
+      });
+      const persisted = await persistOneShipOutboxEvent(tx, evt);
+      return { ref: upserted, refEvt: evt, refEvtPersisted: persisted };
     });
-
-    const refEvt = buildOneShipDomainEvent({
-      eventName: ONESHIP_TWIN_EVENT_TYPES.EXTERNAL_REFERENCE_ADDED,
-      orgId: access.ownerOrgId,
-      shipmentId,
-      sourceRevision: `externalRef:${ref.id}`,
-      actorId: req.user?.sub ?? null,
-      payload: { refId: ref.id, refType: normalizedType, refValue: normalizedValue },
-    });
-    await fanOutOneShipOutboxEvent(refEvt, false);
+    await fanOutOneShipOutboxEvent(refEvt, refEvtPersisted, server.prisma);
 
     reply.code(201);
     return { data: ref, error: null };
@@ -1916,7 +1920,7 @@ export async function oneshipCollaborationRoutes(server: FastifyInstance) {
     }
 
     const now = new Date();
-    const comment = await server.prisma.$transaction(async (tx) => {
+    const { comment, commentEvt, commentEvtPersisted } = await server.prisma.$transaction(async (tx) => {
       const created = await tx.comment.create({
         data: {
           orgId: access.ownerOrgId,
@@ -1966,8 +1970,22 @@ export async function oneshipCollaborationRoutes(server: FastifyInstance) {
         },
       });
 
-      return created;
+      const evt = buildOneShipDomainEvent({
+        eventName: ONESHIP_TWIN_EVENT_TYPES.DISCREPANCY_COMMENTED,
+        orgId: access.ownerOrgId,
+        shipmentId: discrepancy.shipmentId,
+        sourceRevision: `comment:${created.id}`,
+        actorId,
+        payload: {
+          discrepancyId,
+          commentId: created.id,
+          fieldName: discrepancy.fieldName,
+        },
+      });
+      const persisted = await persistOneShipOutboxEvent(tx, evt);
+      return { comment: created, commentEvt: evt, commentEvtPersisted: persisted };
     });
+    await fanOutOneShipOutboxEvent(commentEvt, commentEvtPersisted, server.prisma);
 
     reply.code(201);
     return { data: comment, error: null };
@@ -2330,7 +2348,7 @@ export async function oneshipCollaborationRoutes(server: FastifyInstance) {
     const sla = assessShipmentSla({ discrepancies, tasks });
     const now = new Date();
 
-    const notifiedUserIds = await server.prisma.$transaction(async (tx) => {
+    const { notifiedUserIds, slaEvt, slaEvtPersisted } = await server.prisma.$transaction(async (tx) => {
       const ownerUsers = tx.user?.findMany
         ? await tx.user.findMany({
             where: { organizationId: access.ownerOrgId, active: true },
@@ -2399,8 +2417,27 @@ export async function oneshipCollaborationRoutes(server: FastifyInstance) {
         },
       });
 
-      return ownerUsers.map((u) => u.id);
+      const evt = buildOneShipDomainEvent({
+        eventName: ONESHIP_TWIN_EVENT_TYPES.SLA_ESCALATED,
+        orgId: access.ownerOrgId,
+        shipmentId,
+        sourceRevision: `sla:${shipmentId}:${now.toISOString()}`,
+        actorId,
+        payload: {
+          overdueCount: sla.overdueCount,
+          slaCompliancePercent: sla.slaCompliancePercent,
+          notifiedUserCount: ownerUsers.length,
+        },
+      });
+      const persisted = await persistOneShipOutboxEvent(tx, evt);
+
+      return {
+        notifiedUserIds: ownerUsers.map((u) => u.id),
+        slaEvt: evt,
+        slaEvtPersisted: persisted,
+      };
     });
+    await fanOutOneShipOutboxEvent(slaEvt, slaEvtPersisted, server.prisma);
 
     return {
       data: {

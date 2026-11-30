@@ -10,6 +10,7 @@ import { ONESHIP_TWIN_EVENT_TYPES } from './digitalTwin/eventContracts.js';
 import {
   buildOneShipDomainEvent,
   fanOutOneShipOutboxEvent,
+  persistOneShipOutboxEvent,
 } from './digitalTwin/OneShipEventEmitter.js';
 import {
   compareShipmentDocuments,
@@ -268,7 +269,22 @@ export async function runShipmentComparison(
     const now = new Date();
     const description = `Discrepancy on ${existing.fieldName} (${existing.discrepancyType}) auto-resolved after corrected document version upload`;
 
-    await prisma.$transaction(async (tx) => {
+    const autoResolveEvt = buildOneShipDomainEvent({
+      eventName: ONESHIP_TWIN_EVENT_TYPES.DISCREPANCY_UPDATED,
+      orgId,
+      shipmentId,
+      sourceRevision: `discrepancy:${existing.id}:CORRECTED:${now.toISOString()}`,
+      actorId: triggeredBy ?? null,
+      source: 'system',
+      payload: {
+        discrepancyId: existing.id,
+        fieldName: existing.fieldName,
+        reviewStatus: 'CORRECTED',
+        autoResolved: true,
+      },
+    });
+
+    const autoResolvePersisted = await prisma.$transaction(async (tx) => {
       await tx.documentDiscrepancy.update({
         where: { id: existing.id, orgId },
         data: {
@@ -326,7 +342,10 @@ export async function runShipmentComparison(
           } as Prisma.InputJsonValue,
         },
       });
+
+      return persistOneShipOutboxEvent(tx, autoResolveEvt);
     });
+    await fanOutOneShipOutboxEvent(autoResolveEvt, autoResolvePersisted, prisma);
 
     existing.reviewStatus = 'CORRECTED';
     existing.resolvedBy = resolver;
@@ -429,8 +448,27 @@ export async function runShipmentComparison(
         },
       });
 
-      return { discrepancy, issue };
+      const discEvt = buildOneShipDomainEvent({
+        eventName: ONESHIP_TWIN_EVENT_TYPES.DISCREPANCY_DETECTED,
+        orgId,
+        shipmentId,
+        sourceRevision: `discrepancy:${discrepancy.id}:OPEN`,
+        actorId: triggeredBy ?? null,
+        source: 'system',
+        payload: {
+          discrepancyId: discrepancy.id,
+          fieldName: candidate.fieldName,
+          discrepancyType: candidate.discrepancyType,
+          severity: candidate.severity,
+          correctionTaskId: issue.id,
+        },
+      });
+      const discEvtPersisted = await persistOneShipOutboxEvent(tx, discEvt);
+
+      return { discrepancy, issue, discEvt, discEvtPersisted };
     });
+
+    await fanOutOneShipOutboxEvent(result.discEvt, result.discEvtPersisted, prisma);
 
     existingDiscrepancies.push(result.discrepancy);
     created.push({
@@ -443,23 +481,6 @@ export async function runShipmentComparison(
   }
 
   const totalOpen = existingDiscrepancies.filter((d) => d.reviewStatus === 'OPEN').length;
-
-  if (created.length > 0 || autoCorrected.length > 0) {
-    const discEvt = buildOneShipDomainEvent({
-      eventName: ONESHIP_TWIN_EVENT_TYPES.DISCREPANCY_DETECTED,
-      orgId,
-      shipmentId,
-      sourceRevision: `discrepancies:created=${created.length}:corrected=${autoCorrected.length}:open=${totalOpen}`,
-      actorId: triggeredBy ?? null,
-      source: 'system',
-      payload: {
-        createdCount: created.length,
-        autoCorrectedCount: autoCorrected.length,
-        totalOpen,
-      },
-    });
-    await fanOutOneShipOutboxEvent(discEvt, false);
-  }
 
   return {
     created,

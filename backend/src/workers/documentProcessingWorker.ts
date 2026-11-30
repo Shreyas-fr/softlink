@@ -302,15 +302,31 @@ export function createDocumentProcessingWorker(
       });
 
       if (extraction.status === 'FAILED') {
-        await prisma.documentProcessingJob.updateMany({
-          where: { id: job.id, orgId },
-          data: {
-            status: 'FAILED',
-            errorCode: extraction.errorCode ?? 'DOCQA_EXTRACTION_FAILED',
-            errorMessage: (extraction.errorMessage ?? 'Document extraction returned FAILED').slice(0, 1000),
-            completedAt: new Date(),
-          },
+        const failCode = extraction.errorCode ?? 'DOCQA_EXTRACTION_FAILED';
+        const failMsg = (extraction.errorMessage ?? 'Document extraction returned FAILED').slice(0, 1000);
+        const failEvt = buildOneShipDomainEvent({
+          eventName: ONESHIP_TWIN_EVENT_TYPES.EXTRACTION_FAILED,
+          orgId,
+          shipmentId: job.shipmentId,
+          sourceRevision: `job:${job.id}:FAILED`,
+          actorId: job.documentVersion.uploadedBy ?? null,
+          correlationId: job.correlationId,
+          source: 'worker',
+          payload: { jobId: job.id, documentVersionId: job.documentVersionId, errorCode: failCode },
         });
+        const failPersisted = await prisma.$transaction(async (tx) => {
+          await tx.documentProcessingJob.updateMany({
+            where: { id: job.id, orgId },
+            data: {
+              status: 'FAILED',
+              errorCode: failCode,
+              errorMessage: failMsg,
+              completedAt: new Date(),
+            },
+          });
+          return persistOneShipOutboxEvent(tx, failEvt);
+        });
+        await fanOutOneShipOutboxEvent(failEvt, failPersisted, prisma);
         return;
       }
 
@@ -364,15 +380,6 @@ export function createDocumentProcessingWorker(
         }
       }
 
-      await prisma.documentProcessingJob.updateMany({
-        where: { id: job.id, orgId },
-        data: {
-          status: 'FAILED',
-          errorCode,
-          errorMessage,
-          completedAt: new Date(),
-        },
-      });
       const failEvt = buildOneShipDomainEvent({
         eventName: ONESHIP_TWIN_EVENT_TYPES.EXTRACTION_FAILED,
         orgId,
@@ -383,7 +390,19 @@ export function createDocumentProcessingWorker(
         source: 'worker',
         payload: { jobId: job.id, documentVersionId: job.documentVersionId, errorCode },
       });
-      await fanOutOneShipOutboxEvent(failEvt, false);
+      const failPersisted = await prisma.$transaction(async (tx) => {
+        await tx.documentProcessingJob.updateMany({
+          where: { id: job.id, orgId },
+          data: {
+            status: 'FAILED',
+            errorCode,
+            errorMessage,
+            completedAt: new Date(),
+          },
+        });
+        return persistOneShipOutboxEvent(tx, failEvt);
+      });
+      await fanOutOneShipOutboxEvent(failEvt, failPersisted, prisma);
       console.error(
         `[DocumentProcessingWorker] Terminal failure on jobId=${job.id} ` +
         `(attempt ${nextAttempts}/${job.maxAttempts}, code=${errorCode}): ${errorMessage}`,

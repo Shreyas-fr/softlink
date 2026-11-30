@@ -15,6 +15,7 @@ import {
   type CanonicalDigitalTwinPayload,
 } from '../services/docIntelligence/digitalTwin/DigitalTwinBuilder.js';
 import {
+  detectStaleProjection,
   DigitalTwinConcurrencyError,
   DigitalTwinNotFoundError,
   getOrBuildDigitalTwin,
@@ -22,6 +23,29 @@ import {
   listTwinCheckpoints,
   reconcileShipmentDigitalTwin,
 } from '../services/docIntelligence/digitalTwin/DigitalTwinService.js';
+import { getDigitalTwinProjectionMetrics } from '../events/projections/ShipmentDigitalTwinProjection.js';
+import { container } from '../di/container.js';
+import { TOKENS } from '../di/tokens.js';
+import type { IQueueAdapter } from '../queue/IQueueAdapter.js';
+
+const DIGITAL_TWIN_PROJECTION_QUEUE = 'evt.projection.shipment_digital_twin';
+const HEALTH_STALE_SCAN_LIMIT = 100;
+
+function isDigitalTwinHealthAuthorized(user: { roles?: unknown[]; permissions?: unknown[] } | undefined): boolean {
+  if (!user) return false;
+  const roles = Array.isArray(user.roles) ? user.roles.map((r) => String(r).toLowerCase()) : [];
+  const permissions = Array.isArray(user.permissions)
+    ? user.permissions.map((p) => String(p).toLowerCase())
+    : [];
+  return (
+    roles.includes('admin') ||
+    roles.includes('owner') ||
+    roles.includes('super_admin') ||
+    permissions.includes('*') ||
+    permissions.includes('admin') ||
+    permissions.includes('digital_twin:health')
+  );
+}
 
 const RECONCILE_RATE_LIMIT = { limit: 10, windowMs: 5 * 60 * 1000 }; // 10 reconciliations per 5 min per org+shipment
 
@@ -501,5 +525,136 @@ export async function oneshipDigitalTwinRoutes(server: FastifyInstance) {
       }
       throw err;
     }
+  });
+
+  // 6. GET /api/v1/oneship/digital-twin/health (F-2.4 Operational Observability)
+  server.get('/api/v1/oneship/digital-twin/health', {
+    schema: {
+      description: 'Authenticated, org-scoped, admin/owner-only operational health and observability metrics for the Shipment Digital Twin projection pipeline.',
+      tags: ['OneShip Digital Twin'],
+    },
+  }, async (req, reply) => {
+    const callerOrgId = req.orgId;
+    const actorId = req.user?.sub ?? null;
+    if (!callerOrgId || !actorId) {
+      reply.code(401);
+      return { data: null, error: 'Authentication required' };
+    }
+
+    if (!isDigitalTwinHealthAuthorized(req.user)) {
+      reply.code(403);
+      return { data: null, error: 'Admin or Owner role required to access Digital Twin operational health' };
+    }
+
+    const rawMetrics = getDigitalTwinProjectionMetrics();
+
+    // Queue depth & DLQ stats (best-effort if queue adapter is registered in DI)
+    let queueStats = {
+      queueName: DIGITAL_TWIN_PROJECTION_QUEUE,
+      deadLetterQueue: `${DIGITAL_TWIN_PROJECTION_QUEUE}.dead`,
+      queuedCount: 0,
+      activeCount: 0,
+      deferredCount: 0,
+      dlqCount: 0,
+      available: false,
+    };
+    try {
+      const queueAdapter = container.resolve<IQueueAdapter>(TOKENS.IQueueAdapter);
+      if (queueAdapter && typeof queueAdapter.getQueueStats === 'function') {
+        const stats = await queueAdapter.getQueueStats(DIGITAL_TWIN_PROJECTION_QUEUE);
+        queueStats = {
+          queueName: DIGITAL_TWIN_PROJECTION_QUEUE,
+          deadLetterQueue: stats.deadLetterQueue ?? `${DIGITAL_TWIN_PROJECTION_QUEUE}.dead`,
+          queuedCount: stats.queued ?? 0,
+          activeCount: stats.active ?? 0,
+          deferredCount: stats.deferred ?? 0,
+          dlqCount: stats.failed ?? 0,
+          available: true,
+        };
+      }
+    } catch {
+      // Queue adapter not initialized in unit/isolated test context
+    }
+
+    // Org-scoped outbox backlog metrics
+    const [pendingOutboxCount, oldestPendingOutbox, totalTwins, sampleTwins] = await Promise.all([
+      server.prisma.domainEventLog.count({
+        where: {
+          orgId: callerOrgId,
+          type: { startsWith: 'oneship.' },
+          dispatchedAt: null,
+        },
+      }),
+      server.prisma.domainEventLog.findFirst({
+        where: {
+          orgId: callerOrgId,
+          type: { startsWith: 'oneship.' },
+          dispatchedAt: null,
+        },
+        orderBy: { createdAt: 'asc' },
+        select: { createdAt: true },
+      }),
+      server.prisma.shipmentDigitalTwinState.count({
+        where: { orgId: callerOrgId },
+      }),
+      server.prisma.shipmentDigitalTwinState.findMany({
+        where: { orgId: callerOrgId },
+        select: { shipmentId: true, lastSourceUpdatedAt: true },
+        orderBy: { updatedAt: 'asc' },
+        take: HEALTH_STALE_SCAN_LIMIT,
+      }),
+    ]);
+
+    let staleTwinCount = 0;
+    for (const twin of sampleTwins) {
+      const probe = await detectStaleProjection(
+        server.prisma,
+        callerOrgId,
+        twin.shipmentId,
+        twin.lastSourceUpdatedAt,
+      );
+      if (probe.isStale) staleTwinCount++;
+    }
+
+    const oldestPendingAgeSeconds = oldestPendingOutbox
+      ? Math.max(0, Math.floor((Date.now() - oldestPendingOutbox.createdAt.getTime()) / 1000))
+      : null;
+
+    const status =
+      queueStats.dlqCount > 0 || pendingOutboxCount > 0 || staleTwinCount > 0 || rawMetrics.lastErrorCategory
+        ? 'DEGRADED'
+        : 'HEALTHY';
+
+    return {
+      data: {
+        status,
+        checkedAt: new Date().toISOString(),
+        orgId: callerOrgId,
+        projection: {
+          processedCount: rawMetrics.processedCount,
+          checkpointsCreatedCount: rawMetrics.checkpointsCreatedCount,
+          idempotentSkippedCount: rawMetrics.idempotentSkippedCount,
+          staleRejectedCount: rawMetrics.staleRejectedCount,
+          crossTenantRejectedCount: rawMetrics.crossTenantRejectedCount,
+          unsupportedSchemaCount: rawMetrics.incompatibleSchemaSkippedCount,
+          malformedEventCount: rawMetrics.malformedEventCount,
+          failureCount: rawMetrics.failureCount,
+          lastErrorCategory: rawMetrics.lastErrorCategory,
+          lastProcessedAt: rawMetrics.lastProcessedAt,
+          lastLatencyMs: rawMetrics.lastLatencyMs,
+        },
+        queue: queueStats,
+        outbox: {
+          pendingCount: pendingOutboxCount,
+          oldestPendingAgeSeconds,
+        },
+        twins: {
+          totalCount: totalTwins,
+          sampledCount: sampleTwins.length,
+          staleCount: staleTwinCount,
+        },
+      },
+      error: null,
+    };
   });
 }

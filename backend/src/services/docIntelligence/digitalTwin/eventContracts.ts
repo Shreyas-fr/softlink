@@ -23,9 +23,11 @@ export const ONESHIP_TWIN_EVENT_TYPES = {
   EXTRACTION_FAILED: 'oneship.extraction.failed',
   DISCREPANCY_DETECTED: 'oneship.discrepancy.detected',
   DISCREPANCY_UPDATED: 'oneship.discrepancy.updated',
+  DISCREPANCY_COMMENTED: 'oneship.discrepancy.commented',
   COMPLIANCE_EVALUATED: 'oneship.compliance.evaluated',
   COMPLIANCE_OVERRIDDEN: 'oneship.compliance.overridden',
   TASK_UPDATED: 'oneship.task.updated',
+  SLA_ESCALATED: 'oneship.sla.escalated',
   WEBHOOK_RECEIVED: 'oneship.webhook.received',
 } as const;
 
@@ -130,6 +132,12 @@ export const ONESHIP_TWIN_EVENT_CATALOG: readonly EventContractSpec[] = Object.f
     affectsDomains: ['discrepancies', 'operations', 'audit'],
   },
   {
+    eventName: ONESHIP_TWIN_EVENT_TYPES.DISCREPANCY_COMMENTED,
+    triggerSource: 'POST /api/v1/oneship/discrepancies/:discrepancyId/comments',
+    idempotencyStrategy: 'Dedupe by (commentId) + stateHashSha256',
+    affectsDomains: ['milestonesAndEvents', 'audit'],
+  },
+  {
     eventName: ONESHIP_TWIN_EVENT_TYPES.COMPLIANCE_EVALUATED,
     triggerSource: 'POST /api/v1/oneship/shipments/:shipmentId/compliance/evaluate',
     idempotencyStrategy: 'Dedupe by (snapshotId) + stateHashSha256',
@@ -146,6 +154,12 @@ export const ONESHIP_TWIN_EVENT_CATALOG: readonly EventContractSpec[] = Object.f
     triggerSource: 'PATCH /api/v1/oneship/tasks/:taskId',
     idempotencyStrategy: 'Dedupe by (taskId, status, updatedAt) + stateHashSha256',
     affectsDomains: ['tasks', 'operations', 'audit'],
+  },
+  {
+    eventName: ONESHIP_TWIN_EVENT_TYPES.SLA_ESCALATED,
+    triggerSource: 'POST /api/v1/oneship/shipments/:shipmentId/sla/escalate',
+    idempotencyStrategy: 'Dedupe by (shipmentId, escalatedAt) + stateHashSha256',
+    affectsDomains: ['milestonesAndEvents', 'operations', 'audit'],
   },
   {
     eventName: ONESHIP_TWIN_EVENT_TYPES.WEBHOOK_RECEIVED,
