@@ -9,12 +9,12 @@
       rel="stylesheet"
       href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800;900&family=JetBrains+Mono:wght@400;500;600&display=swap"
     />
-    <title>Open TMS</title>
+    <title>OneShip — Enterprise Logistics Intelligence</title>
   </head>
   <body>
     <script>
-      // Apply saved theme before React renders to prevent flash
-      (function(){var t=localStorage.getItem('theme-mode');if(t==='light'||t==='dark')document.documentElement.setAttribute('data-theme',t)})();
+      // Apply saved theme before React renders to prevent flash (refined dark default)
+      (function(){var t=localStorage.getItem('theme-mode');document.documentElement.setAttribute('data-theme',(t==='light'||t==='dark')?t:'dark')})();
     </script>
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>

@@ -13,6 +13,8 @@ import {
   Brain,
   Bug,
   Calendar,
+  ChevronLeft,
+  ChevronRight,
   ClipboardCheck,
   Siren,
   Radar,
@@ -74,6 +76,7 @@ import { useCurrentUser } from '../hooks/useCurrentUser';
 import { logout } from '../authFetch';
 import { API_URL } from '../api';
 import { Logo } from '@/components/brand/Logo';
+import { OneShipMark } from '@/components/brand/OneShipMark';
 import { Input } from '@/components/ui/input';
 import {
   Dialog,
@@ -93,26 +96,21 @@ import { cn } from '@/lib/utils';
 
 /* ── Theme mode ─────────────────────────────────────── */
 function useThemeMode() {
-  const [mode, setMode] = useState<'light' | 'dark' | 'system'>(() => {
-    return (localStorage.getItem('theme-mode') as 'light' | 'dark' | 'system') || 'system';
+  const [mode, setMode] = useState<'light' | 'dark'>(() => {
+    const saved = localStorage.getItem('theme-mode');
+    return saved === 'light' ? 'light' : 'dark';
   });
 
   useEffect(() => {
     const root = document.documentElement;
-    if (mode === 'system') {
-      root.removeAttribute('data-theme');
-      localStorage.removeItem('theme-mode');
-    } else {
-      root.setAttribute('data-theme', mode);
-      localStorage.setItem('theme-mode', mode);
-    }
+    root.setAttribute('data-theme', mode);
+    localStorage.setItem('theme-mode', mode);
   }, [mode]);
 
-  const cycle = () =>
-    setMode(prev => (prev === 'light' ? 'dark' : prev === 'dark' ? 'system' : 'light'));
+  const cycle = () => setMode(prev => (prev === 'dark' ? 'light' : 'dark'));
 
-  const Icon = mode === 'light' ? Sun : mode === 'dark' ? Moon : SunMoon;
-  const label = mode === 'light' ? 'Light' : mode === 'dark' ? 'Dark' : 'System';
+  const Icon = mode === 'light' ? Sun : Moon;
+  const label = mode === 'light' ? 'Light' : 'Dark';
 
   return { cycle, Icon, label };
 }
@@ -141,33 +139,30 @@ const APPS: AppDef[] = [
   {
     key: 'operations', icon: Truck, label: 'Operations', basePath: '/',
     sections: [
-      { title: 'Operations', items: [
-        { to: '/', icon: LayoutDashboard, label: 'Dashboard', end: true },
-        { to: '/map', icon: MapIcon, label: 'Map View' },
-        { to: '/sla', icon: Timer, label: 'SLA Dashboard' },
+      { title: 'Workspace', items: [
+        { to: '/', icon: LayoutDashboard, label: 'Overview', end: true },
         { to: '/shipments', icon: Truck, label: 'Shipments' },
         { to: '/orders', icon: FileText, label: 'Orders' },
-        { to: '/consolidations', icon: Container, label: 'Consolidations' },
-        { to: '/cold-chain/capa', icon: AlertTriangle, label: 'CAPA Reports' },
-        { to: '/agent-decisions', icon: Bot, label: 'Agent Decisions' },
-        { to: '/automation-rules', icon: Zap, label: 'Automation Rules' },
-        { to: '/devices', icon: Locate, label: 'Devices' },
-        { to: '/cutoff-monitor', icon: AlarmClock, label: 'Cutoff At Risk' },
-        { to: '/oneship/integrations', icon: Webhook, label: 'OneShip Integrations' },
-        { to: '/oneship/security', icon: ShieldCheck, label: 'Security & Audit' },
+        { to: '/triage/board', icon: ListChecks, label: 'Tasks & Issues' },
+        { to: '/documents', icon: FileSpreadsheet, label: 'Documents' },
+        { to: '/carriers', icon: Handshake, label: 'Partners & Carriers' },
       ]},
-      { title: 'Returns', items: [
-        { to: '/returns', icon: Undo2, label: 'Returns / RMA' },
-        { to: '/returns/refund-review', icon: Landmark, label: 'Refund Review' },
+      { title: 'Intelligence', items: [
+        { to: '/sla', icon: Timer, label: 'SLA & Readiness' },
+        { to: '/map', icon: MapIcon, label: 'Corridor Map' },
+        { to: '/agent-decisions', icon: Bot, label: 'AI Decisions' },
+        { to: '/reports', icon: BarChart3, label: 'Analytics' },
+      ]},
+      { title: 'Governance', items: [
+        { to: '/oneship/security', icon: ShieldCheck, label: 'Security & Audit' },
+        { to: '/oneship/integrations', icon: Webhook, label: 'Integrations' },
+        { to: '/automation-rules', icon: Zap, label: 'Automation Rules' },
       ]},
       { title: 'Network', items: [
-        { to: '/carriers', icon: Truck, label: 'Carriers' },
-        { to: '/carrier-bidding', icon: Handshake, label: 'Carrier Bidding' },
-        { to: '/carrier-cutoffs', icon: Clock, label: 'Carrier Cutoffs' },
         { to: '/customers', icon: Users, label: 'Customers' },
         { to: '/locations', icon: MapPin, label: 'Locations' },
         { to: '/lanes', icon: Route, label: 'Lanes' },
-        { to: '/packaging-types', icon: Boxes, label: 'Packaging Types' },
+        { to: '/consolidations', icon: Container, label: 'Consolidations' },
       ]},
     ],
   },
@@ -315,7 +310,20 @@ function GlobalSearch() {
   const [loading, setLoading] = useState(false);
   const [open, setOpen] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    function onKeyDown(e: KeyboardEvent) {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        inputRef.current?.focus();
+        setOpen(true);
+      }
+    }
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   useEffect(() => {
     if (debounceRef.current) clearTimeout(debounceRef.current);
@@ -360,19 +368,28 @@ function GlobalSearch() {
   const count = resultCount(results);
 
   return (
-    <div ref={containerRef} className="relative max-w-md flex-1">
-      <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+    <div ref={containerRef} className="relative w-full max-w-sm">
+      <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-muted-foreground" />
       <Input
+        ref={inputRef}
         type="search"
-        placeholder="Search shipments, orders, carriers..."
-        className="pl-9 pr-9"
+        placeholder="Search shipments, orders, refs..."
+        className="h-8 border-border/80 bg-card/80 pl-8 pr-14 text-[13px] placeholder:text-muted-foreground/70 focus-visible:bg-card"
         value={query}
         onChange={e => setQuery(e.target.value)}
         onFocus={() => setOpen(true)}
         onKeyDown={e => {
-          if (e.key === 'Escape') setOpen(false);
+          if (e.key === 'Escape') {
+            setOpen(false);
+            inputRef.current?.blur();
+          }
         }}
       />
+      {!query && (
+        <kbd className="pointer-events-none absolute right-2 top-1/2 hidden -translate-y-1/2 items-center gap-0.5 rounded border border-border bg-elevated px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground sm:inline-flex">
+          ⌘K
+        </kbd>
+      )}
       {loading ? (
         <Loader2 className="absolute right-3 top-1/2 h-4 w-4 -translate-y-1/2 animate-spin text-muted-foreground" />
       ) : query ? (
@@ -505,18 +522,68 @@ function detectApp(pathname: string): string {
   return 'operations';
 }
 
+function buildBreadcrumbs(pathname: string): Array<{ label: string; to?: string }> {
+  if (pathname === '/' || pathname === '') return [{ label: 'Overview' }];
+  const map: Record<string, string> = {
+    shipments: 'Shipments',
+    orders: 'Orders',
+    carriers: 'Partners & Carriers',
+    customers: 'Customers',
+    locations: 'Locations',
+    lanes: 'Lanes',
+    documents: 'Documents',
+    sla: 'SLA & Readiness',
+    map: 'Corridor Map',
+    reports: 'Analytics',
+    triage: 'Tasks & Triage',
+    board: 'All Tasks',
+    oneship: 'OneShip',
+    security: 'Security & Audit',
+    integrations: 'Integrations',
+    settings: 'Settings',
+    create: 'Create',
+    edit: 'Edit',
+  };
+  const parts = pathname.split('/').filter(Boolean);
+  const crumbs: Array<{ label: string; to?: string }> = [];
+  let acc = '';
+  parts.forEach((seg, idx) => {
+    acc += `/${seg}`;
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-/i.test(seg);
+    const label = isUuid ? `Record ${seg.slice(0, 8)}` : map[seg] || seg.replace(/-/g, ' ');
+    crumbs.push({
+      label,
+      to: idx < parts.length - 1 && seg !== 'oneship' ? acc : undefined,
+    });
+  });
+  return crumbs;
+}
+
 /* ── Layout ─────────────────────────────────────────── */
 export default function VNextLayout() {
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(() => {
+    return localStorage.getItem('oneship-sidebar-collapsed') === '1';
+  });
   const [appGridOpen, setAppGridOpen] = useState(false);
   const theme = useThemeMode();
   const location = useLocation();
   const navigate = useNavigate();
   const { user, hasPermission } = useCurrentUser();
 
+  const toggleCollapse = () => {
+    setSidebarCollapsed(prev => {
+      const next = !prev;
+      localStorage.setItem('oneship-sidebar-collapsed', next ? '1' : '0');
+      return next;
+    });
+  };
+
   const initials = user
     ? `${(user.firstName?.[0] || user.email[0] || '').toUpperCase()}${(user.lastName?.[0] || '').toUpperCase()}`
     : '';
+  const primaryRole = user?.roles?.[0] ? String(user.roles[0]).replace(/_/g, ' ') : 'Member';
+  const breadcrumbs = buildBreadcrumbs(location.pathname);
 
   const canAccessApp = (app: AppDef) =>
     !app.requiredAnyPermission || app.requiredAnyPermission.some(p => hasPermission(p));
@@ -525,8 +592,6 @@ export default function VNextLayout() {
   const activeAppKey = detectApp(location.pathname);
   const activeApp = APPS.find(a => a.key === activeAppKey) || APPS[0];
 
-  // Keep users out of apps they can't access (e.g. a dispatcher deep-linking to
-  // /settings). Wait for the user to load so admins aren't bounced mid-fetch.
   useEffect(() => {
     if (user && !canAccessApp(activeApp)) navigate('/');
   }, [user, activeApp, navigate]);
@@ -543,19 +608,45 @@ export default function VNextLayout() {
       {/* Sidebar */}
       <aside
         className={cn(
-          'fixed inset-y-0 left-0 z-40 flex w-64 shrink-0 flex-col border-r border-border bg-card transition-transform lg:static lg:translate-x-0 print:hidden',
-          sidebarOpen ? 'translate-x-0' : '-translate-x-full',
+          'fixed inset-y-0 left-0 z-40 flex shrink-0 flex-col border-r border-border bg-sidebar transition-all duration-200 lg:static lg:translate-x-0 print:hidden',
+          sidebarCollapsed ? 'lg:w-[68px]' : 'w-60',
+          sidebarOpen ? 'translate-x-0 w-60' : '-translate-x-full',
         )}
       >
-        <div className="flex h-16 items-center px-5">
-          <Logo size="md" />
+        <div
+          className={cn(
+            'flex h-14 items-center border-b border-border/70',
+            sidebarCollapsed ? 'justify-center px-2' : 'justify-between px-4',
+          )}
+        >
+          <button
+            type="button"
+            onClick={() => navigate('/')}
+            className="min-w-0 text-left focus-visible:outline-none"
+          >
+            <OneShipMark collapsed={sidebarCollapsed} />
+          </button>
+          {!sidebarCollapsed && (
+            <button
+              type="button"
+              onClick={toggleCollapse}
+              className="hidden h-7 w-7 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-elevated hover:text-foreground lg:inline-flex"
+              title="Collapse sidebar"
+              aria-label="Collapse sidebar"
+            >
+              <ChevronLeft className="h-4 w-4" />
+            </button>
+          )}
         </div>
-        <nav className="flex-1 space-y-6 overflow-y-auto px-3 py-4">
+
+        <nav className="flex-1 space-y-5 overflow-y-auto px-2.5 py-4">
           {activeApp.sections.map(section => (
             <div key={section.title}>
-              <div className="px-3 pb-2 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-                {section.title}
-              </div>
+              {!sidebarCollapsed && (
+                <div className="px-2.5 pb-1.5 text-[10px] font-semibold uppercase tracking-[0.08em] text-muted-foreground/80">
+                  {section.title}
+                </div>
+              )}
               <ul className="space-y-0.5">
                 {section.items.map(item => {
                   const ItemIcon = item.icon;
@@ -564,22 +655,33 @@ export default function VNextLayout() {
                       <NavLink
                         to={item.to}
                         end={item.end}
+                        title={sidebarCollapsed ? item.label : undefined}
                         onClick={() => setSidebarOpen(false)}
                         className={({ isActive }) =>
                           cn(
-                            'flex items-center gap-3 rounded-md px-3 py-2 text-sm font-medium transition-colors',
+                            'group flex items-center rounded-md text-[13px] font-medium transition-colors',
+                            sidebarCollapsed ? 'justify-center px-2 py-2' : 'gap-2.5 px-2.5 py-1.5',
                             isActive
-                              ? 'bg-primary/10 text-primary'
-                              : 'text-muted-foreground hover:bg-muted/40 hover:text-foreground',
+                              ? 'bg-primary/12 text-foreground shadow-[inset_2px_0_0_0_hsl(var(--shadcn-primary))]'
+                              : 'text-muted-foreground hover:bg-elevated/70 hover:text-foreground',
                           )
                         }
                       >
-                        <ItemIcon className="h-4 w-4" />
-                        <span className="flex-1">{item.label}</span>
-                        {item.badge && (
-                          <span className="rounded-full bg-primary/15 px-2 py-0.5 text-[10px] font-semibold text-primary">
-                            {item.badge}
-                          </span>
+                        {({ isActive }) => (
+                          <>
+                            <ItemIcon
+                              className={cn(
+                                'h-4 w-4 shrink-0 transition-colors',
+                                isActive ? 'text-primary' : 'text-muted-foreground group-hover:text-foreground',
+                              )}
+                            />
+                            {!sidebarCollapsed && <span className="flex-1 truncate">{item.label}</span>}
+                            {!sidebarCollapsed && item.badge && (
+                              <span className="rounded bg-primary/15 px-1.5 py-0.5 text-[10px] font-semibold text-primary">
+                                {item.badge}
+                              </span>
+                            )}
+                          </>
                         )}
                       </NavLink>
                     </li>
@@ -589,96 +691,171 @@ export default function VNextLayout() {
             </div>
           ))}
         </nav>
+
+        {/* Sidebar Footer: Collapse button (when collapsed) + User Profile */}
+        <div className="border-t border-border/70 p-2.5">
+          {sidebarCollapsed ? (
+            <div className="flex flex-col items-center gap-2">
+              <button
+                type="button"
+                onClick={toggleCollapse}
+                className="hidden h-8 w-8 items-center justify-center rounded-md text-muted-foreground hover:bg-elevated hover:text-foreground lg:inline-flex"
+                title="Expand sidebar"
+                aria-label="Expand sidebar"
+              >
+                <ChevronRight className="h-4 w-4" />
+              </button>
+              <div
+                className="flex h-8 w-8 items-center justify-center rounded-full border border-primary/30 bg-primary/15 text-[11px] font-semibold text-primary"
+                title={user ? `${user.firstName} ${user.lastName} (${user.email})` : 'Account'}
+              >
+                {initials || '?'}
+              </div>
+            </div>
+          ) : (
+            <div className="flex items-center gap-2.5 rounded-md border border-border/60 bg-card/70 px-2.5 py-2">
+              <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full border border-primary/30 bg-primary/15 text-[11px] font-semibold text-primary">
+                {initials || '?'}
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-[12px] font-medium text-foreground">
+                  {user ? `${user.firstName || ''} ${user.lastName || ''}`.trim() || user.email : 'Workspace User'}
+                </div>
+                <div className="truncate text-[10px] capitalize text-muted-foreground">
+                  {primaryRole}
+                </div>
+              </div>
+            </div>
+          )}
+        </div>
       </aside>
 
       {/* Mobile overlay */}
       {sidebarOpen && (
         <div
-          className="fixed inset-0 z-30 bg-black/40 lg:hidden"
+          className="fixed inset-0 z-30 bg-black/60 backdrop-blur-[1px] lg:hidden"
           onClick={() => setSidebarOpen(false)}
         />
       )}
 
       {/* Main column */}
       <div className="flex min-h-screen min-w-0 flex-1 flex-col">
-        <header className="sticky top-0 z-20 flex h-16 items-center gap-3 border-b border-border bg-background/80 px-4 backdrop-blur md:px-6 print:hidden">
-          <button
-            type="button"
-            onClick={() => setSidebarOpen(o => !o)}
-            className="inline-flex h-9 w-9 items-center justify-center rounded-md text-muted-foreground hover:bg-muted/40 hover:text-foreground lg:hidden"
-            aria-label="Toggle sidebar"
-          >
-            <Menu className="h-5 w-5" />
-          </button>
-
-          <GlobalSearch />
-
-          <div className="flex items-center gap-1">
+        <header className="sticky top-0 z-20 flex h-14 items-center justify-between gap-3 border-b border-border/80 bg-background/85 px-4 backdrop-blur-md md:px-6 print:hidden">
+          <div className="flex min-w-0 items-center gap-3">
             <button
               type="button"
-              className="relative inline-flex h-9 w-9 items-center justify-center rounded-md text-muted-foreground hover:bg-muted/40 hover:text-foreground"
-              aria-label="Notifications"
+              onClick={() => setSidebarOpen(o => !o)}
+              className="inline-flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground hover:bg-elevated hover:text-foreground lg:hidden"
+              aria-label="Toggle sidebar"
             >
-              <Bell className="h-4 w-4" />
-              <span className="absolute right-2 top-2 h-2 w-2 rounded-full bg-destructive ring-2 ring-background" />
+              <Menu className="h-4 w-4" />
             </button>
 
-            <button
-              type="button"
-              onClick={() => setAppGridOpen(true)}
-              className="inline-flex h-9 w-9 items-center justify-center rounded-md text-muted-foreground hover:bg-muted/40 hover:text-foreground"
-              aria-label="Switch app"
-              title="Switch app"
-            >
-              <Grid3x3 className="h-4 w-4" />
-            </button>
+            {/* Quiet Breadcrumb Navigation */}
+            <nav aria-label="Breadcrumb" className="hidden items-center gap-1.5 text-[12px] md:flex">
+              <button
+                type="button"
+                onClick={() => navigate('/')}
+                className="font-medium text-muted-foreground transition-colors hover:text-foreground"
+              >
+                OneShip
+              </button>
+              {breadcrumbs.map((crumb, idx) => (
+                <React.Fragment key={`${crumb.label}-${idx}`}>
+                  <ChevronRight className="h-3.5 w-3.5 text-muted-foreground/50" />
+                  {crumb.to ? (
+                    <button
+                      type="button"
+                      onClick={() => navigate(crumb.to!)}
+                      className="capitalize text-muted-foreground transition-colors hover:text-foreground"
+                    >
+                      {crumb.label}
+                    </button>
+                  ) : (
+                    <span className="font-medium capitalize text-foreground">{crumb.label}</span>
+                  )}
+                </React.Fragment>
+              ))}
+            </nav>
+          </div>
 
-            <button
-              type="button"
-              onClick={theme.cycle}
-              className="inline-flex h-9 w-9 items-center justify-center rounded-md text-muted-foreground hover:bg-muted/40 hover:text-foreground"
-              title={`Theme: ${theme.label}`}
-              aria-label={`Theme: ${theme.label}`}
-            >
-              <ThemeIcon className="h-4 w-4" />
-            </button>
+          <div className="flex flex-1 items-center justify-end gap-2">
+            <GlobalSearch />
 
-            <DropdownMenu>
-              <DropdownMenuTrigger asChild>
-                <button
-                  type="button"
-                  className="ml-1 flex h-9 w-9 items-center justify-center rounded-full bg-brand-gradient text-xs font-semibold text-white"
-                  title={user ? `${user.firstName} ${user.lastName}` : 'Account'}
-                >
-                  {initials || '?'}
-                </button>
-              </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="w-56">
-                {user && (
-                  <>
-                    <DropdownMenuLabel className="font-normal">
-                      <div className="text-sm font-semibold">
-                        {user.firstName} {user.lastName}
-                      </div>
-                      <div className="text-xs text-muted-foreground">{user.email}</div>
-                    </DropdownMenuLabel>
-                    <DropdownMenuSeparator />
-                  </>
-                )}
-                <DropdownMenuItem onClick={() => navigate('/settings/users')}>
-                  <Users className="h-4 w-4" />
-                  Manage users
-                </DropdownMenuItem>
-                <DropdownMenuItem onClick={logout}>
-                  <LogOut className="h-4 w-4" />
-                  Sign out
-                </DropdownMenuItem>
-              </DropdownMenuContent>
-            </DropdownMenu>
+            <div className="flex items-center gap-1 border-l border-border/70 pl-2">
+              <button
+                type="button"
+                onClick={() => navigate('/triage/board')}
+                className="relative inline-flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-elevated hover:text-foreground"
+                aria-label="Notifications & Exceptions"
+                title="Exceptions & Notifications"
+              >
+                <Bell className="h-4 w-4" />
+                <span className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-primary" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setAppGridOpen(true)}
+                className="inline-flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-elevated hover:text-foreground"
+                aria-label="Switch workspace module"
+                title="Switch module"
+              >
+                <Grid3x3 className="h-4 w-4" />
+              </button>
+
+              <button
+                type="button"
+                onClick={theme.cycle}
+                className="inline-flex h-8 w-8 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-elevated hover:text-foreground"
+                title={`Theme: ${theme.label}`}
+                aria-label={`Theme: ${theme.label}`}
+              >
+                <ThemeIcon className="h-4 w-4" />
+              </button>
+
+              <DropdownMenu>
+                <DropdownMenuTrigger asChild>
+                  <button
+                    type="button"
+                    className="ml-1 flex h-8 w-8 items-center justify-center rounded-full border border-primary/30 bg-primary/15 text-[11px] font-semibold text-primary transition-colors hover:bg-primary/25"
+                    title={user ? `${user.firstName} ${user.lastName}` : 'Account'}
+                  >
+                    {initials || '?'}
+                  </button>
+                </DropdownMenuTrigger>
+                <DropdownMenuContent align="end" className="w-56">
+                  {user && (
+                    <>
+                      <DropdownMenuLabel className="font-normal">
+                        <div className="text-[13px] font-semibold text-foreground">
+                          {user.firstName} {user.lastName}
+                        </div>
+                        <div className="text-[11px] text-muted-foreground">{user.email}</div>
+                      </DropdownMenuLabel>
+                      <DropdownMenuSeparator />
+                    </>
+                  )}
+                  <DropdownMenuItem onClick={() => navigate('/oneship/security')}>
+                    <ShieldCheck className="h-4 w-4" />
+                    Security &amp; Audit
+                  </DropdownMenuItem>
+                  <DropdownMenuItem onClick={() => navigate('/settings/users')}>
+                    <Users className="h-4 w-4" />
+                    Manage users
+                  </DropdownMenuItem>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem onClick={logout}>
+                    <LogOut className="h-4 w-4" />
+                    Sign out
+                  </DropdownMenuItem>
+                </DropdownMenuContent>
+              </DropdownMenu>
+            </div>
           </div>
         </header>
 
-        <main className="min-w-0 flex-1 px-4 py-6 md:px-8 md:py-8 print:p-0">
+        <main className="min-w-0 flex-1 px-4 py-5 md:px-7 md:py-6 print:p-0">
           <div className="mx-auto max-w-[1440px] print:max-w-none">
             <ErrorBoundary>
               <Outlet />
