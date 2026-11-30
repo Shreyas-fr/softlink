@@ -76,16 +76,35 @@ export class PgBossEventBus implements IEventBus {
    * queue, for a process that does (#327).
    */
   async fanOut<T>(event: DomainEvent<T>): Promise<void> {
+    try {
+      await this.fanOutStrict(event);
+    } catch (err) {
+      console.error(`[EventBus] Fan-out failed for event ${event.id} (${event.type}): ${(err as Error).message}`);
+    }
+  }
+
+  /**
+   * Strict variant of `fanOut()` that propagates queue publish errors to the caller.
+   * Used by the OneShip transactional outbox emitter and durable outbox relay so
+   * `DomainEventLog.dispatchedAt` is ONLY stamped after durable queue publication succeeds.
+   */
+  async fanOutStrict<T>(event: DomainEvent<T>): Promise<void> {
     if (!this.consuming) {
-      await this.queue.publish(DISPATCH_QUEUE, toMessage(event)).catch((err) => {
-        console.error(`[EventBus] Dispatch failed for event ${event.id} (${event.type}): ${(err as Error).message}`);
-      });
+      await this.queue.publish(DISPATCH_QUEUE, toMessage(event));
       return;
     }
-    await this.fanOutLocally(event);
+    await this.fanOutLocallyStrict(event);
   }
 
   private async fanOutLocally<T>(event: DomainEvent<T>): Promise<void> {
+    try {
+      await this.fanOutLocallyStrict(event);
+    } catch (err) {
+      console.error(`[EventBus] Fan-out failed for event ${event.id} (${event.type}): ${(err as Error).message}`);
+    }
+  }
+
+  private async fanOutLocallyStrict<T>(event: DomainEvent<T>): Promise<void> {
     const fanOutPromises: Promise<string>[] = [];
 
     for (const [handlerName, registration] of this.registry) {
@@ -95,9 +114,7 @@ export class PgBossEventBus implements IEventBus {
     }
 
     if (fanOutPromises.length > 0) {
-      await Promise.all(fanOutPromises).catch((err) => {
-        console.error(`[EventBus] Fan-out failed for event ${event.id} (${event.type}): ${(err as Error).message}`);
-      });
+      await Promise.all(fanOutPromises);
     }
   }
 

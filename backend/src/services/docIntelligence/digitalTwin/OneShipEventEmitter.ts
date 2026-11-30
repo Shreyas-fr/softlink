@@ -118,26 +118,59 @@ export async function persistOneShipOutboxEvent(
 }
 
 /**
- * Fan out an already-committed OneShip domain event via `PgBossEventBus.fanOut()`.
- * Never throws to callers (since the authoritative mutation + outbox row are already committed).
+ * Fan out an already-committed OneShip domain event via `PgBossEventBus.fanOutStrict()`.
+ *
+ * Durability invariant (F-2.1):
+ * - `DomainEventLog.dispatchedAt` is stamped ONLY after `fanOutStrict()` succeeds.
+ * - If `fanOutStrict()` throws (or process crashes before dispatch), `dispatchedAt`
+ *   remains NULL so the periodic `oneshipOutboxRelayWorker` rediscovers and dispatches
+ *   the persisted outbox row (at-least-once delivery; idempotent projection).
+ * - Never throws to callers because the authoritative mutation + outbox row are
+ *   already safely committed in PostgreSQL.
  */
 export async function fanOutOneShipOutboxEvent(
   event: DomainEvent<OneShipTwinEventContract>,
   wasPersistedInTx = true,
+  prisma?: any,
 ): Promise<void> {
   const bus = resolveEventBusSafe();
   if (!bus) return;
 
   try {
     const pgBus = bus as PgBossEventBus;
-    if (wasPersistedInTx && typeof pgBus.fanOut === 'function') {
+    if (wasPersistedInTx && typeof pgBus.fanOutStrict === 'function') {
+      await pgBus.fanOutStrict(event);
+    } else if (wasPersistedInTx && typeof pgBus.fanOut === 'function') {
       await pgBus.fanOut(event);
     } else {
       await bus.publish(event);
     }
+
+    // Stamp dispatchedAt ONLY after durable queue publication succeeded.
+    const db = prisma ?? resolvePrismaSafe();
+    if (db?.domainEventLog?.updateMany) {
+      await db.domainEventLog
+        .updateMany({
+          where: { id: event.id, orgId: event.orgId, dispatchedAt: null },
+          data: { dispatchedAt: new Date() },
+        })
+        .catch((stampErr: any) => {
+          console.warn(
+            `[OneShipEventEmitter] Failed to stamp dispatchedAt for ${event.id}: ${stampErr?.message ?? stampErr}`,
+          );
+        });
+    }
   } catch (err: any) {
     console.error(
-      `[OneShipEventEmitter] Post-commit fan-out failed for ${event.type} (${event.id}, shipment=${event.entityId}): ${err?.message ?? err}`,
+      `[OneShipEventEmitter] Post-commit fan-out failed for ${event.type} (${event.id}, shipment=${event.entityId}); leaving dispatchedAt=null for outbox relay: ${err?.message ?? err}`,
     );
+  }
+}
+
+function resolvePrismaSafe(): any {
+  try {
+    return container.resolve(TOKENS.PrismaClient);
+  } catch {
+    return null;
   }
 }

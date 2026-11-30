@@ -187,6 +187,26 @@ async function startWorker() {
     await registerEventHandlers(eventBus, prisma, emailService, storageProvider, llmProvider, commandBus, skillRegistry);
     await eventBus.start();
     console.log('[Worker] Event handlers registered and started');
+
+    // Register OneShip durable outbox relay & stale Digital Twin sweeper (Phase 5 Stage 2 F-2.1)
+    try {
+      const outboxBoss = (queue as any).boss;
+      if (outboxBoss) {
+        const {
+          createOneShipOutboxRelayWorker,
+          registerOneShipOutboxRelaySchedule,
+          ONESHIP_OUTBOX_RELAY_QUEUE,
+        } = await import('./workers/oneshipOutboxRelayWorker.js');
+        await registerOneShipOutboxRelaySchedule(outboxBoss);
+        await queue.subscribe(
+          ONESHIP_OUTBOX_RELAY_QUEUE,
+          createOneShipOutboxRelayWorker(prisma, eventBus),
+        );
+        console.log('[Worker] OneShip outbox relay & stale Digital Twin sweeper registered');
+      }
+    } catch (err) {
+      console.warn('[Worker] OneShip outbox relay worker failed to register:', (err as Error).message);
+    }
   }
 
   // Integration workers (inbound webhook). The legacy outbound carrier and

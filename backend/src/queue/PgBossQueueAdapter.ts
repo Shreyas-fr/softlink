@@ -111,6 +111,27 @@ export class PgBossQueueAdapter implements IQueueAdapter {
           try {
             await handler(job.data as QueueMessage);
           } catch (err: any) {
+            // Permanent / non-retryable validation errors (e.g. unsupported schema version,
+            // malformed event envelope) are routed directly to the DLQ without pointless retries.
+            if (err?.permanent === true) {
+              const dlq = queueName + DEAD_LETTER_SUFFIX;
+              const reasonCode = typeof err?.code === 'string' ? err.code : 'PERMANENT_ERROR';
+              console.error(
+                `[Queue] Permanent error on ${queueName} (${reasonCode}) — routing directly to DLQ ${dlq}`,
+              );
+              await this.ensureQueue(queueName);
+              await this.boss.send(dlq, {
+                ...(typeof job.data === 'object' && job.data !== null ? job.data : { raw: null }),
+                metadata: {
+                  ...(typeof job.data?.metadata === 'object' && job.data?.metadata !== null
+                    ? job.data.metadata
+                    : {}),
+                  deadLetterReason: reasonCode,
+                  deadLetteredAt: new Date().toISOString(),
+                },
+              });
+              continue;
+            }
             console.error(`[Queue] Worker error on ${queueName}:`, err.message);
             throw err;
           }

@@ -348,6 +348,27 @@ async function start() {
         server.log.warn('EDI retry worker failed to register: ' + (err as Error).message);
       }
 
+      // OneShip Durable Outbox Relay & Stale Digital Twin Reconciliation Sweeper (Phase 5 Stage 2 F-2.1)
+      try {
+        const outboxBoss = (queue as any).boss;
+        if (outboxBoss) {
+          const {
+            createOneShipOutboxRelayWorker,
+            registerOneShipOutboxRelaySchedule,
+            ONESHIP_OUTBOX_RELAY_QUEUE,
+          } = await import('./workers/oneshipOutboxRelayWorker.js');
+          const outboxEventBus = container.resolve<any>(TOKENS.IEventBus);
+          await registerOneShipOutboxRelaySchedule(outboxBoss);
+          await queue.subscribe(
+            ONESHIP_OUTBOX_RELAY_QUEUE,
+            createOneShipOutboxRelayWorker(server.prisma, outboxEventBus),
+          );
+          server.log.info('OneShip outbox relay & stale Digital Twin sweeper registered');
+        }
+      } catch (err) {
+        server.log.warn('OneShip outbox relay worker failed to register: ' + (err as Error).message);
+      }
+
       server.log.info('Embedded queue workers registered (set DISABLE_EMBEDDED_WORKERS=true to use separate worker container)');
     } else {
       server.log.info('Embedded workers disabled — using separate worker container');
