@@ -184,13 +184,17 @@ export default function OneShipIntegrationsPage() {
   return (
     <div className="space-y-6">
       {/* Page Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-foreground">
+      <div className="flex flex-wrap items-end justify-between gap-3 border-b border-border/70 pb-5">
+        <div className="space-y-1">
+          <div className="flex items-center gap-2 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">
+            <span className="h-1.5 w-1.5 rounded-full bg-accent" />
+            <span>Governance &amp; External Connectors</span>
+          </div>
+          <h1 className="text-[26px] font-semibold leading-tight tracking-tight text-foreground">
             OneShip Integrations
           </h1>
-          <p className="text-sm text-muted-foreground">
-            Monitor authenticated webhook deliveries and manage organization webhook API keys.
+          <p className="text-[13px] text-muted-foreground">
+            Monitor signed webhook deliveries, idempotency deduplication, and organization webhook API keys.
           </p>
         </div>
       </div>

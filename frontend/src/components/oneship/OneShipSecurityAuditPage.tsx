@@ -7,6 +7,7 @@ import {
   FileCheck2,
   Key,
   KeyRound,
+  Layers,
   Loader2,
   LogOut,
   RefreshCw,
@@ -182,9 +183,40 @@ export default function OneShipSecurityAuditPage() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [appliedActionFilter, loadOverview]);
 
+  // Digital Twin Operational Health (F-2.4 — Admin/Owner only; gracefully hidden on 403)
+  const [twinHealth, setTwinHealth] = useState<{
+    status: string;
+    projection: {
+      processedCount: number;
+      failureCount: number;
+      unsupportedSchemaCount: number;
+      crossTenantRejectedCount: number;
+      lastErrorCategory: string | null;
+      lastLatencyMs: number | null;
+    };
+    queue: { queuedCount: number; dlqCount: number; available: boolean };
+    outbox: { pendingCount: number; oldestPendingAgeSeconds: number | null };
+    twins: { totalCount: number; staleCount: number };
+  } | null>(null);
+
+  const loadTwinHealth = useCallback(async () => {
+    try {
+      const res = await fetch(`${API_URL}/api/v1/oneship/digital-twin/health`);
+      if (!res.ok) {
+        setTwinHealth(null);
+        return;
+      }
+      const json = await res.json();
+      if (json?.data) setTwinHealth(json.data);
+    } catch {
+      setTwinHealth(null);
+    }
+  }, []);
+
   useEffect(() => {
     loadMfaStatus();
-  }, [loadMfaStatus]);
+    loadTwinHealth();
+  }, [loadMfaStatus, loadTwinHealth]);
 
   // Debounce typing in action filter input so server-side ?action= filter stays in sync
   useEffect(() => {
@@ -371,12 +403,97 @@ export default function OneShipSecurityAuditPage() {
           onClick={() => {
             loadOverview(appliedActionFilter, false);
             loadMfaStatus();
+            loadTwinHealth();
           }}
         >
           <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`} />
           Refresh
         </Button>
       </div>
+
+      {twinHealth && (
+        <Card className="border-primary/25 bg-card" data-testid="security-twin-health-card">
+          <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-2 pb-3">
+            <div className="flex items-center gap-2">
+              <Layers className="h-4 w-4 text-primary" />
+              <CardTitle className="text-[14px]">
+                Digital Twin Projection Pipeline Health (Org-Scoped)
+              </CardTitle>
+              <Badge variant={twinHealth.status === 'HEALTHY' ? 'success' : 'warning'} className="text-[10px]">
+                {twinHealth.status}
+              </Badge>
+            </div>
+            <span className="font-mono text-[11px] text-muted-foreground">
+              Last Error Category: {twinHealth.projection.lastErrorCategory || 'NONE'}
+            </span>
+          </CardHeader>
+          <CardContent>
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
+              <div className="rounded-md border border-border/70 bg-elevated/40 px-3 py-2">
+                <div className="text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
+                  Outbox Pending
+                </div>
+                <div className="mt-1 font-mono text-[18px] font-semibold text-foreground">
+                  {twinHealth.outbox.pendingCount}
+                </div>
+                <div className="text-[10px] text-muted-foreground">
+                  {twinHealth.outbox.oldestPendingAgeSeconds != null
+                    ? `Oldest: ${twinHealth.outbox.oldestPendingAgeSeconds}s`
+                    : 'All events dispatched'}
+                </div>
+              </div>
+              <div className="rounded-md border border-border/70 bg-elevated/40 px-3 py-2">
+                <div className="text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
+                  Queue / DLQ
+                </div>
+                <div className="mt-1 font-mono text-[18px] font-semibold text-foreground">
+                  {twinHealth.queue.queuedCount} /{' '}
+                  <span className={twinHealth.queue.dlqCount > 0 ? 'text-destructive' : ''}>
+                    {twinHealth.queue.dlqCount}
+                  </span>
+                </div>
+                <div className="text-[10px] text-muted-foreground">Queued / Dead-letter</div>
+              </div>
+              <div className="rounded-md border border-border/70 bg-elevated/40 px-3 py-2">
+                <div className="text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
+                  Org Twins / Stale
+                </div>
+                <div className="mt-1 font-mono text-[18px] font-semibold text-foreground">
+                  {twinHealth.twins.totalCount} /{' '}
+                  <span className={twinHealth.twins.staleCount > 0 ? 'text-warning' : 'text-success'}>
+                    {twinHealth.twins.staleCount}
+                  </span>
+                </div>
+                <div className="text-[10px] text-muted-foreground">Projected / Stale</div>
+              </div>
+              <div className="rounded-md border border-border/70 bg-elevated/40 px-3 py-2">
+                <div className="text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
+                  Cross-Tenant Blocked
+                </div>
+                <div className="mt-1 font-mono text-[18px] font-semibold text-foreground">
+                  {twinHealth.projection.crossTenantRejectedCount}
+                </div>
+                <div className="text-[10px] text-muted-foreground">
+                  Unsupported schema: {twinHealth.projection.unsupportedSchemaCount}
+                </div>
+              </div>
+              <div className="rounded-md border border-border/70 bg-elevated/40 px-3 py-2">
+                <div className="text-[10px] font-medium uppercase tracking-wider text-muted-foreground">
+                  Processed / Failures
+                </div>
+                <div className="mt-1 font-mono text-[18px] font-semibold text-foreground">
+                  {twinHealth.projection.processedCount} / {twinHealth.projection.failureCount}
+                </div>
+                <div className="text-[10px] text-muted-foreground">
+                  {twinHealth.projection.lastLatencyMs != null
+                    ? `Last latency: ${twinHealth.projection.lastLatencyMs}ms`
+                    : 'In-process telemetry'}
+                </div>
+              </div>
+            </div>
+          </CardContent>
+        </Card>
+      )}
 
       {error && (
         <Card>
