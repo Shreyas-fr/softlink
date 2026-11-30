@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -104,13 +104,19 @@ export function OneShipDigitalTwinTab({
   const [inspectedDetail, setInspectedDetail] = useState<any | null>(null);
   const [inspectLoading, setInspectLoading] = useState(false);
 
+  // Monotonic sequence guard against out-of-order concurrent refreshes (B5)
+  const loadSeqRef = useRef(0);
+
   const loadTwinAndCheckpoints = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     try {
       const [twinRes, cpRes] = await Promise.all([
         fetch(`${API_URL}/api/v1/oneship/shipments/${shipmentId}/twin`),
         fetch(`${API_URL}/api/v1/oneship/shipments/${shipmentId}/twin/checkpoints?limit=10`),
       ]);
       const [twinJson, cpJson] = await Promise.all([twinRes.json(), cpRes.json()]);
+
+      if (seq !== loadSeqRef.current) return; // Discard stale concurrent response
 
       if (!twinRes.ok || twinJson.error) {
         throw new Error(twinJson.error || 'Failed to load Shipment Digital Twin');
@@ -133,9 +139,12 @@ export function OneShipDigitalTwinTab({
       }
       setError(null);
     } catch (err: any) {
+      if (seq !== loadSeqRef.current) return;
       setError(err?.message || 'Failed to load Shipment Digital Twin');
     } finally {
-      setLoading(false);
+      if (seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [shipmentId]);
 
@@ -305,15 +314,17 @@ export function OneShipDigitalTwinTab({
               <Badge variant="outline" className="font-mono text-[11px]">
                 {twinResp.twinSchemaVersion}
               </Badge>
-              <button
-                type="button"
-                onClick={() => handleCopyHash(twinResp.stateHashSha256)}
-                className="inline-flex items-center gap-1 rounded border border-border bg-background px-2 py-0.5 font-mono text-[11px] text-muted-foreground hover:text-foreground"
-                title={`Copy full SHA-256: ${twinResp.stateHashSha256}`}
-              >
-                <span>sha256:{twinResp.stateHashSha256.slice(0, 12)}</span>
-                <Copy className="h-3 w-3" />
-              </button>
+              {twinResp.stateHashSha256 && (
+                <button
+                  type="button"
+                  onClick={() => handleCopyHash(twinResp.stateHashSha256)}
+                  className="inline-flex items-center gap-1 rounded border border-border bg-background px-2 py-0.5 font-mono text-[11px] text-muted-foreground hover:text-foreground"
+                  title={`Copy full SHA-256: ${twinResp.stateHashSha256}`}
+                >
+                  <span>sha256:{twinResp.stateHashSha256.slice(0, 12)}</span>
+                  <Copy className="h-3 w-3" />
+                </button>
+              )}
               {twinResp.redactionApplied && (
                 <Badge variant="warning" className="gap-1">
                   <Lock className="h-3 w-3" />
@@ -471,6 +482,18 @@ export function OneShipDigitalTwinTab({
                 {twin.operationsAndAudit?.auditEventCount ?? 0}
               </span>
             </div>
+            {(twin.milestonesAndEvents?.conflicts?.length ?? 0) > 0 && (
+              <div className="mt-1 space-y-1 rounded border border-amber-500/30 bg-amber-500/10 p-2 text-[11px]">
+                <div className="font-medium text-amber-700 dark:text-amber-300">
+                  Non-destructive milestone conflicts detected (authoritative TMS status preserved):
+                </div>
+                {twin.milestonesAndEvents.conflicts.slice(0, 3).map((c, idx) => (
+                  <div key={c.eventId || idx} className="text-muted-foreground">
+                    &bull; {c.eventType || 'external_event'}: {c.reason || 'Conflicting sequence'}
+                  </div>
+                ))}
+              </div>
+            )}
           </CardContent>
         </Card>
       </div>
@@ -740,7 +763,7 @@ export function OneShipDigitalTwinTab({
                   </Badge>
                 </div>
                 <span className="font-mono text-[10px] text-muted-foreground">
-                  {diffResult.fromHash.slice(0, 10)} &rarr; {diffResult.toHash.slice(0, 10)}
+                  {(diffResult.fromHash || 'redacted').slice(0, 10)} &rarr; {(diffResult.toHash || 'redacted').slice(0, 10)}
                 </span>
               </div>
               {diffResult.changes.length === 0 ? (
@@ -770,8 +793,13 @@ export function OneShipDigitalTwinTab({
             </div>
           )}
 
-          <div className="divide-y divide-border rounded-md border">
-            {checkpoints.map((cp) => (
+          {checkpoints.length === 0 ? (
+            <p className="rounded-md border border-dashed border-border p-4 text-center text-xs text-muted-foreground">
+              No immutable checkpoints recorded yet. Reconcile or trigger a shipment mutation to capture v1.
+            </p>
+          ) : (
+            <div className="divide-y divide-border rounded-md border">
+              {checkpoints.map((cp) => (
               <div key={cp.id} className="p-2.5 text-xs">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-2">
@@ -782,7 +810,7 @@ export function OneShipDigitalTwinTab({
                       {cp.triggerEventType}
                     </code>
                     <span className="font-mono text-[10px] text-muted-foreground">
-                      sha256:{cp.stateHashSha256.slice(0, 12)}
+                      {cp.stateHashSha256 ? `sha256:${cp.stateHashSha256.slice(0, 12)}` : 'sha256:redacted'}
                     </span>
                     {cp.diffSummary?.changedDomains && cp.diffSummary.changedDomains.length > 0 && (
                       <span className="text-muted-foreground">
@@ -835,7 +863,8 @@ export function OneShipDigitalTwinTab({
                 )}
               </div>
             ))}
-          </div>
+            </div>
+          )}
 
           {hasMoreCheckpoints && (
             <div className="flex justify-center pt-1">

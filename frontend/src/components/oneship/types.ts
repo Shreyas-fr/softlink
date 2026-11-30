@@ -962,7 +962,7 @@ export interface OneShipTwinCheckpointItem {
   triggerEventId: string | null;
   triggerEventType: string;
   provenance: Record<string, unknown> | null;
-  stateHashSha256: string;
+  stateHashSha256: string | null;
   diffSummary: { changedDomains?: string[]; identical?: boolean } | null;
   retentionUntil: string | null;
   createdAt: string;
@@ -1224,7 +1224,7 @@ export interface OneShipTwinCheckpointItem {
   triggerEventId: string | null;
   triggerEventType: string;
   provenance: Record<string, unknown> | null;
-  stateHashSha256: string;
+  stateHashSha256: string | null;
   diffSummary: { changedDomains?: string[]; identical?: boolean } | null;
   retentionUntil: string | null;
   createdAt: string;
