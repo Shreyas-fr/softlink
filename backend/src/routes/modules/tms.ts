@@ -73,6 +73,7 @@ import {
   oneshipSecurityPublicRoutes,
   oneshipSecurityAuthenticatedRoutes,
 } from '../oneshipSecurity.js';
+import { oneshipDigitalTwinRoutes } from '../oneshipDigitalTwin.js';
 
 /**
  * Registered at the root, outside the JWT scope. These routes are public or authenticate
@@ -151,4 +152,5 @@ export async function registerTmsAuthenticatedRoutes(app: FastifyInstance): Prom
   await app.register(oneshipCollaborationRoutes);
   await app.register(oneshipWebhookAdminRoutes);
   await app.register(oneshipSecurityAuthenticatedRoutes);
+  await app.register(oneshipDigitalTwinRoutes);
 }
