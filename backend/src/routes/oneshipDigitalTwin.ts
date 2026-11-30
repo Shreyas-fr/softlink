@@ -7,9 +7,11 @@ import {
 } from '../services/docIntelligence/shipmentAccess.js';
 import { checkAndRecordActorRateLimit } from '../services/docIntelligence/rateLimiter.js';
 import {
+  computeCanonicalStateHash,
   computeTwinStructuralDiff,
   DigitalTwinRoleError,
   redactTwinForRole,
+  validateDigitalTwinRole,
   type CanonicalDigitalTwinPayload,
 } from '../services/docIntelligence/digitalTwin/DigitalTwinBuilder.js';
 import {
@@ -75,13 +77,16 @@ export async function oneshipDigitalTwinRoutes(server: FastifyInstance) {
     try {
       const record = await getOrBuildDigitalTwin(server.prisma, access.ownerOrgId, shipmentId, actorId);
       const redacted = redactTwinForRole(record.canonicalState, access.accessRole);
+      const exposedHash = redacted.redactionApplied
+        ? computeCanonicalStateHash(redacted.twin)
+        : record.stateHashSha256;
 
       return {
         data: {
           shipmentId: record.shipmentId,
           twinVersion: record.twinVersion,
           twinSchemaVersion: record.twinSchemaVersion,
-          stateHashSha256: record.stateHashSha256,
+          stateHashSha256: exposedHash,
           lastTriggerType: record.lastTriggerType,
           projectedAt: record.projectedAt,
           lastSourceUpdatedAt: record.lastSourceUpdatedAt,
@@ -148,6 +153,17 @@ export async function oneshipDigitalTwinRoutes(server: FastifyInstance) {
       throw err;
     }
 
+    let roleInfo: { normalizedRole: string; isRestricted: boolean };
+    try {
+      roleInfo = validateDigitalTwinRole(access.accessRole);
+    } catch (err) {
+      if (err instanceof DigitalTwinRoleError) {
+        reply.code(err.statusCode);
+        return { data: null, error: err.message };
+      }
+      throw err;
+    }
+
     const limit = typeof query.limit === 'number' ? query.limit : 20;
     const cursorVersion = typeof query.cursor === 'number' ? query.cursor : undefined;
 
@@ -159,6 +175,8 @@ export async function oneshipDigitalTwinRoutes(server: FastifyInstance) {
     return {
       data: {
         shipmentId,
+        accessRole: roleInfo.normalizedRole,
+        redactionApplied: roleInfo.isRestricted,
         items: page.items.map((cp) => ({
           id: cp.id,
           twinVersion: cp.twinVersion,
@@ -166,13 +184,16 @@ export async function oneshipDigitalTwinRoutes(server: FastifyInstance) {
           triggerEventId: cp.triggerEventId,
           triggerEventType: cp.triggerEventType,
           provenance: cp.provenanceJson,
-          stateHashSha256: cp.stateHashSha256,
-          diffSummary: cp.diffFromPrevJson
-            ? {
-                changedDomains: (cp.diffFromPrevJson as any).changedDomains ?? [],
-                identical: Boolean((cp.diffFromPrevJson as any).identical),
-              }
-            : null,
+          // Do not leak canonical commercial hash or unredacted changedDomains to restricted roles
+          stateHashSha256: roleInfo.isRestricted ? null : cp.stateHashSha256,
+          diffSummary: roleInfo.isRestricted
+            ? null
+            : cp.diffFromPrevJson
+              ? {
+                  changedDomains: (cp.diffFromPrevJson as any).changedDomains ?? [],
+                  identical: Boolean((cp.diffFromPrevJson as any).identical),
+                }
+              : null,
           retentionUntil: cp.retentionUntil ? cp.retentionUntil.toISOString() : null,
           createdAt: cp.createdAt.toISOString(),
         })),
@@ -236,6 +257,9 @@ export async function oneshipDigitalTwinRoutes(server: FastifyInstance) {
         cp.stateJson as unknown as CanonicalDigitalTwinPayload,
         access.accessRole,
       );
+      const exposedHash = redacted.redactionApplied
+        ? computeCanonicalStateHash(redacted.twin)
+        : cp.stateHashSha256;
 
       return {
         data: {
@@ -245,7 +269,7 @@ export async function oneshipDigitalTwinRoutes(server: FastifyInstance) {
           twinSchemaVersion: cp.twinSchemaVersion,
           triggerEventType: cp.triggerEventType,
           provenance: cp.provenanceJson,
-          stateHashSha256: cp.stateHashSha256,
+          stateHashSha256: exposedHash,
           retentionUntil: cp.retentionUntil ? cp.retentionUntil.toISOString() : null,
           createdAt: cp.createdAt.toISOString(),
           accessRole: redacted.accessRole,

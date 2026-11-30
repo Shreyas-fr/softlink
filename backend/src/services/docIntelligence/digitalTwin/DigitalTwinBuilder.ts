@@ -157,6 +157,7 @@ export interface TwinBuilderInput {
     description: string | null;
     source: string;
     eventTime: Date | string;
+    createdAt?: Date | string;
     address?: string | null;
     rawPayload?: Record<string, unknown> | null;
   }>;
@@ -223,14 +224,13 @@ export interface CanonicalDigitalTwinPayload {
       partnerOrgName: string | null;
       role: string;
       status: string;
-      invitedEmail: string | null;
+      hasInvitedEmail: boolean;
       acceptedAt: string | null;
     }>;
     authorizedUserCount: number;
     authorizedUsers: Array<{
       id: string;
       organizationId: string;
-      displayName: string;
     }>;
     provenance: TwinDomainProvenance;
   };
@@ -629,7 +629,7 @@ export function buildShipmentDigitalTwin(input: TwinBuilderInput): BuiltDigitalT
     ...input.externalReferences.map((r) => toIsoOrNull(r.createdAt)),
   ]);
 
-  // 2. Participants
+  // 2. Participants (PII-minimised: store opaque IDs only, never raw personal emails in immutable checkpoints)
   const sortedPartners = [...input.partners]
     .sort((a, b) => a.partnerOrgId.localeCompare(b.partnerOrgId) || a.id.localeCompare(b.id))
     .map((p) => ({
@@ -638,7 +638,7 @@ export function buildShipmentDigitalTwin(input: TwinBuilderInput): BuiltDigitalT
       partnerOrgName: p.partnerOrgName ?? null,
       role: p.partnerRole,
       status: p.status,
-      invitedEmail: p.invitedEmail ?? null,
+      hasInvitedEmail: Boolean(p.invitedEmail && p.invitedEmail.trim().length > 0),
       acceptedAt: toIsoOrNull(p.acceptedAt),
     }));
   const sortedUsers = [...input.authorizedUsers]
@@ -646,7 +646,6 @@ export function buildShipmentDigitalTwin(input: TwinBuilderInput): BuiltDigitalT
     .map((u) => ({
       id: u.id,
       organizationId: u.organizationId,
-      displayName: [u.firstName, u.lastName].filter(Boolean).join(' ').trim() || u.email,
     }));
   const participantsUpdatedAt = maxIsoTimestamp(input.partners.map((p) => toIsoOrNull(p.updatedAt)));
 
@@ -862,7 +861,8 @@ export function buildShipmentDigitalTwin(input: TwinBuilderInput): BuiltDigitalT
   ]);
   const latestMilestoneEvent = normalizedEvents.find((e) => classifyMilestoneRank(e.eventType) !== null) ?? null;
   const eventsUpdatedAt = maxIsoTimestamp([
-    normalizedEvents[0]?.eventTime ?? null,
+    ...normalizedEvents.map((e) => e.eventTime),
+    ...input.events.map((e) => toIsoOrNull(e.createdAt)),
     lastExternalEventAt,
   ]);
 
@@ -1198,17 +1198,59 @@ const COMMERCIAL_FIELD_KEYS = new Set<string>([
   'commercialvalue',
   'paymentterms',
   'freightcharges',
+  'subtotal',
+  'taxamount',
+  'discountamount',
+  'customsvalue',
+  'lineamount',
+  'extendedprice',
 ]);
 
 const REDACTED_MARKER = '[REDACTED_BY_ROLE]';
 
-function redactCommercialFields(fields: Record<string, unknown>, redactedTracker: Set<string>): Record<string, unknown> {
+export function normalizeCommercialFieldKey(key: string): string {
+  return key.toLowerCase().replace(/[_-]/g, '');
+}
+
+export function validateDigitalTwinRole(accessRole: string): {
+  normalizedRole: string;
+  isRestricted: boolean;
+} {
+  const normalizedRole = (accessRole || '').trim().toUpperCase();
+  if (FULL_COMMERCIAL_ROLES.has(normalizedRole)) {
+    return { normalizedRole, isRestricted: false };
+  }
+  if (REDACTED_COMMERCIAL_ROLES.has(normalizedRole)) {
+    return { normalizedRole, isRestricted: true };
+  }
+  throw new DigitalTwinRoleError(
+    403,
+    `Access denied: unrecognized or unauthorized Digital Twin role "${accessRole}"`,
+  );
+}
+
+function redactCommercialValueRecursive(
+  value: unknown,
+  pathPrefix: string,
+  redactedTracker: Set<string>,
+): unknown {
+  if (value === null || value === undefined || typeof value !== 'object') {
+    return value;
+  }
+
+  if (Array.isArray(value)) {
+    return value.map((item) => redactCommercialValueRecursive(item, `${pathPrefix}[]`, redactedTracker));
+  }
+
+  const obj = value as Record<string, unknown>;
   const out: Record<string, unknown> = {};
-  for (const [key, val] of Object.entries(fields)) {
-    const lower = key.toLowerCase();
-    if (COMMERCIAL_FIELD_KEYS.has(lower)) {
+  for (const [key, val] of Object.entries(obj)) {
+    const normalized = normalizeCommercialFieldKey(key);
+    if (COMMERCIAL_FIELD_KEYS.has(normalized)) {
       out[key] = REDACTED_MARKER;
-      redactedTracker.add(`extractions.fields.${key}`);
+      redactedTracker.add(`${pathPrefix}.${key}`);
+    } else if (val !== null && typeof val === 'object') {
+      out[key] = redactCommercialValueRecursive(val, `${pathPrefix}.${key}`, redactedTracker);
     } else {
       out[key] = val;
     }
@@ -1224,16 +1266,16 @@ export interface RedactedDigitalTwinResponse {
 }
 
 /**
- * Applies commercial-field redaction strictly at request/serialization time.
+ * Applies recursive commercial-field redaction strictly at request/serialization time.
  * Never mutates the canonical input object; fails closed (403) on unknown roles.
  */
 export function redactTwinForRole(
   canonical: CanonicalDigitalTwinPayload,
   accessRole: string,
 ): RedactedDigitalTwinResponse {
-  const normalizedRole = (accessRole || '').trim().toUpperCase();
+  const { normalizedRole, isRestricted } = validateDigitalTwinRole(accessRole);
 
-  if (FULL_COMMERCIAL_ROLES.has(normalizedRole)) {
+  if (!isRestricted) {
     return {
       twin: structuredClone(canonical),
       accessRole: normalizedRole,
@@ -1242,25 +1284,18 @@ export function redactTwinForRole(
     };
   }
 
-  if (!REDACTED_COMMERCIAL_ROLES.has(normalizedRole)) {
-    throw new DigitalTwinRoleError(
-      403,
-      `Access denied: unrecognized or unauthorized Digital Twin role "${accessRole}"`,
-    );
-  }
-
   const clone = structuredClone(canonical);
   const redactedTracker = new Set<string>();
 
-  // 1. Redact commercial pricing/currency values from extracted document fields
+  // 1. Recursively redact commercial pricing/currency values across nested objects & line-item arrays
   clone.extractions.records = clone.extractions.records.map((rec) => ({
     ...rec,
-    fields: redactCommercialFields(rec.fields, redactedTracker),
+    fields: redactCommercialValueRecursive(rec.fields, 'extractions.fields', redactedTracker) as Record<string, unknown>,
   }));
 
-  // 2. Redact commercial discrepancy values (declaredValue / currency)
+  // 2. Redact commercial discrepancy values (normalizing snake_case / hyphenated field names)
   clone.discrepancies.items = clone.discrepancies.items.map((item) => {
-    if (COMMERCIAL_FIELD_KEYS.has(item.fieldName.toLowerCase())) {
+    if (COMMERCIAL_FIELD_KEYS.has(normalizeCommercialFieldKey(item.fieldName))) {
       redactedTracker.add(`discrepancies.${item.fieldName}`);
       return {
         ...item,
@@ -1270,15 +1305,6 @@ export function redactTwinForRole(
       };
     }
     return item;
-  });
-
-  // 3. Redact partner invitation emails
-  clone.participants.partners = clone.participants.partners.map((p) => {
-    if (p.invitedEmail !== null) {
-      redactedTracker.add('participants.partners.invitedEmail');
-      return { ...p, invitedEmail: REDACTED_MARKER };
-    }
-    return p;
   });
 
   return {

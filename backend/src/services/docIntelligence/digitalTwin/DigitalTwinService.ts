@@ -309,6 +309,7 @@ export async function loadAuthoritativeTwinInput(
       description: e.description,
       source: e.source ?? 'system',
       eventTime: e.eventTime,
+      createdAt: (e as any).createdAt ?? e.eventTime,
       address: e.address,
       rawPayload: (e.rawPayload ?? null) as Record<string, unknown> | null,
     })),
@@ -318,8 +319,10 @@ export async function loadAuthoritativeTwinInput(
 }
 
 /**
- * Lightweight freshness probe to detect whether authoritative source records
- * have been updated after the last projected `lastSourceUpdatedAt`.
+ * Lightweight freshness probe across ALL 12 projected authoritative sources.
+ * Uses indexed single-row `findFirst` queries (zero full-table scans) and probes
+ * `ShipmentEvent.createdAt` (persistence time) in addition to `eventTime` so
+ * backdated webhook events are never missed.
  */
 export async function detectStaleProjection(
   prisma: PrismaClient,
@@ -327,52 +330,117 @@ export async function detectStaleProjection(
   shipmentId: string,
   projectedSourceUpdatedAt: Date | null,
 ): Promise<{ isStale: boolean; latestAuthoritativeUpdatedAt: Date | null }> {
-  const [shipment, latestDoc, latestDisc, latestSnap, latestOv, latestTask, latestEvt] =
-    await Promise.all([
-      prisma.shipment.findFirst({
-        where: { id: shipmentId, orgId: ownerOrgId },
-        select: { updatedAt: true },
-      }),
-      prisma.documentVersion.findFirst({
-        where: { orgId: ownerOrgId, shipmentId },
-        orderBy: { updatedAt: 'desc' },
-        select: { updatedAt: true },
-      }),
-      prisma.documentDiscrepancy.findFirst({
-        where: { orgId: ownerOrgId, shipmentId },
-        orderBy: { updatedAt: 'desc' },
-        select: { updatedAt: true },
-      }),
-      prisma.shipmentComplianceSnapshot.findFirst({
-        where: { orgId: ownerOrgId, shipmentId },
-        orderBy: { evaluatedAt: 'desc' },
-        select: { evaluatedAt: true },
-      }),
-      prisma.complianceFindingOverride.findFirst({
-        where: { orgId: ownerOrgId, shipmentId },
-        orderBy: { createdAt: 'desc' },
-        select: { createdAt: true },
-      }),
-      prisma.issue.findFirst({
-        where: { orgId: ownerOrgId, sourceEntityType: 'shipment', sourceEntityId: shipmentId },
-        orderBy: { updatedAt: 'desc' },
-        select: { updatedAt: true },
-      }),
-      prisma.shipmentEvent.findFirst({
-        where: { shipmentId, shipment: { orgId: ownerOrgId } },
-        orderBy: { eventTime: 'desc' },
-        select: { eventTime: true },
-      }),
-    ]);
+  const [
+    shipment,
+    latestPartner,
+    latestDoc,
+    latestExtraction,
+    latestExtRef,
+    latestDisc,
+    latestSnap,
+    latestOv,
+    latestTask,
+    latestEvtByCreated,
+    latestEvtByTime,
+    latestIntegrationEvt,
+    latestAudit,
+  ] = await Promise.all([
+    prisma.shipment.findFirst({
+      where: { id: shipmentId, orgId: ownerOrgId },
+      select: { updatedAt: true },
+    }),
+    prisma.shipmentPartner?.findFirst
+      ? prisma.shipmentPartner.findFirst({
+          where: { orgId: ownerOrgId, shipmentId },
+          orderBy: { updatedAt: 'desc' },
+          select: { updatedAt: true },
+        })
+      : Promise.resolve(null),
+    prisma.documentVersion.findFirst({
+      where: { orgId: ownerOrgId, shipmentId },
+      orderBy: { updatedAt: 'desc' },
+      select: { updatedAt: true },
+    }),
+    prisma.documentExtractionResult?.findFirst
+      ? prisma.documentExtractionResult.findFirst({
+          where: { orgId: ownerOrgId, shipmentId },
+          orderBy: { updatedAt: 'desc' },
+          select: { updatedAt: true },
+        })
+      : Promise.resolve(null),
+    prisma.shipmentExternalReference?.findFirst
+      ? prisma.shipmentExternalReference.findFirst({
+          where: { orgId: ownerOrgId, shipmentId },
+          orderBy: { createdAt: 'desc' },
+          select: { createdAt: true },
+        })
+      : Promise.resolve(null),
+    prisma.documentDiscrepancy.findFirst({
+      where: { orgId: ownerOrgId, shipmentId },
+      orderBy: { updatedAt: 'desc' },
+      select: { updatedAt: true },
+    }),
+    prisma.shipmentComplianceSnapshot.findFirst({
+      where: { orgId: ownerOrgId, shipmentId },
+      orderBy: { evaluatedAt: 'desc' },
+      select: { evaluatedAt: true },
+    }),
+    prisma.complianceFindingOverride.findFirst({
+      where: { orgId: ownerOrgId, shipmentId },
+      orderBy: { createdAt: 'desc' },
+      select: { createdAt: true },
+    }),
+    prisma.issue.findFirst({
+      where: { orgId: ownerOrgId, sourceEntityType: 'shipment', sourceEntityId: shipmentId },
+      orderBy: { updatedAt: 'desc' },
+      select: { updatedAt: true },
+    }),
+    prisma.shipmentEvent.findFirst({
+      where: { shipmentId, shipment: { orgId: ownerOrgId } },
+      orderBy: { createdAt: 'desc' },
+      select: { createdAt: true },
+    }),
+    prisma.shipmentEvent.findFirst({
+      where: { shipmentId, shipment: { orgId: ownerOrgId } },
+      orderBy: { eventTime: 'desc' },
+      select: { eventTime: true },
+    }),
+    prisma.integrationEvent?.findFirst
+      ? prisma.integrationEvent.findFirst({
+          where: { orgId: ownerOrgId, shipmentId },
+          orderBy: { receivedAt: 'desc' },
+          select: { receivedAt: true },
+        })
+      : Promise.resolve(null),
+    prisma.auditLog?.findFirst
+      ? prisma.auditLog.findFirst({
+          where: {
+            orgId: ownerOrgId,
+            OR: [
+              { entityType: 'shipment', entityId: shipmentId },
+              { changes: { path: ['shipmentId'], equals: shipmentId } },
+            ],
+          },
+          orderBy: { createdAt: 'desc' },
+          select: { createdAt: true },
+        })
+      : Promise.resolve(null),
+  ]);
 
   const candidates = [
     shipment?.updatedAt,
+    latestPartner?.updatedAt,
     latestDoc?.updatedAt,
+    latestExtraction?.updatedAt,
+    latestExtRef?.createdAt,
     latestDisc?.updatedAt,
     latestSnap?.evaluatedAt,
     latestOv?.createdAt,
     latestTask?.updatedAt,
-    latestEvt?.eventTime,
+    latestEvtByCreated?.createdAt,
+    latestEvtByTime?.eventTime,
+    latestIntegrationEvt?.receivedAt,
+    latestAudit?.createdAt,
   ].filter((d): d is Date => d instanceof Date && !Number.isNaN(d.getTime()));
 
   if (candidates.length === 0) {

@@ -14,6 +14,8 @@ import {
   ONESHIP_TWIN_EVENT_TYPES,
 } from '../../services/docIntelligence/digitalTwin/eventContracts';
 import {
+  detectStaleProjection,
+  DigitalTwinConcurrencyError,
   reconcileShipmentDigitalTwin,
 } from '../../services/docIntelligence/digitalTwin/DigitalTwinService';
 import { oneshipDigitalTwinRoutes } from '../../routes/oneshipDigitalTwin';
@@ -319,8 +321,47 @@ describe('OneShip Phase 5 Stage 1 — Shipment Digital Twin Core', () => {
         // Operational fields like grossWeight remain visible
         expect(res.twin.extractions.records[0].fields.grossWeight).toBe(1200);
         expect(res.twin.discrepancies.items[0].valueA).toBe('[REDACTED_BY_ROLE]');
-        expect(res.twin.participants.partners[0].invitedEmail).toBe('[REDACTED_BY_ROLE]');
       }
+
+      // F-3: Raw personal emails MUST NOT exist in canonical checkpoint payload (even when user names are missing)
+      const noNameInput = makeBaseInput({
+        authorizedUsers: [
+          { id: USER_ID, organizationId: OWNER_ORG, email: 'secret.person@oneship.demo', firstName: null, lastName: null },
+        ],
+      });
+      const canonicalNoPii = buildShipmentDigitalTwin(noNameInput).payload;
+      const serialized = JSON.stringify(canonicalNoPii);
+      expect(serialized).not.toContain('secret.person@oneship.demo');
+      expect(serialized).not.toContain('broker@oneship.demo');
+      expect(serialized).not.toContain('transporter@oneship.demo');
+      expect(canonicalNoPii.participants.authorizedUsers[0]).toEqual({ id: USER_ID, organizationId: OWNER_ORG });
+      expect(canonicalNoPii.participants.partners[0].hasInvitedEmail).toBe(true);
+
+      // F-2: Recursive redaction for nested objects, lineItems arrays, snake_case & hyphenated commercial keys
+      const nestedInput = makeBaseInput();
+      nestedInput.documentVersions[0].extraction!.fields = {
+        grossWeight: 1200,
+        pricing: { declared_value: 52000, invoice_currency: 'EUR', freight_charges: 800 },
+        lineItems: [
+          { sku: 'VALVE-1', quantity: 10, unitPrice: 500, 'total-amount': 5000, 'unit-price': 500 },
+        ],
+      };
+      nestedInput.discrepancies[0].fieldName = 'declared_value';
+      const nestedCanonical = buildShipmentDigitalTwin(nestedInput).payload;
+      const redactedNested = redactTwinForRole(nestedCanonical, 'TRANSPORTER');
+      const f = redactedNested.twin.extractions.records[0].fields as any;
+      expect(f.grossWeight).toBe(1200);
+      expect(f.pricing.declared_value).toBe('[REDACTED_BY_ROLE]');
+      expect(f.pricing.invoice_currency).toBe('[REDACTED_BY_ROLE]');
+      expect(f.pricing.freight_charges).toBe('[REDACTED_BY_ROLE]');
+      expect(f.lineItems[0].sku).toBe('VALVE-1');
+      expect(f.lineItems[0].quantity).toBe(10);
+      expect(f.lineItems[0].unitPrice).toBe('[REDACTED_BY_ROLE]');
+      expect(f.lineItems[0]['total-amount']).toBe('[REDACTED_BY_ROLE]');
+      expect(f.lineItems[0]['unit-price']).toBe('[REDACTED_BY_ROLE]');
+      expect(redactedNested.twin.discrepancies.items[0].valueA).toBe('[REDACTED_BY_ROLE]');
+      // Canonical object remains unredacted
+      expect((nestedCanonical.extractions.records[0].fields as any).pricing.declared_value).toBe(52000);
 
       // Canonical object was NEVER mutated
       expect(canonical.extractions.records[0].fields.declaredValue).toBe(48500.5);
@@ -663,14 +704,22 @@ describe('OneShip Phase 5 Stage 1 — Shipment Digital Twin Core', () => {
       }
       await outsider.app.close();
 
-      // 2. Revoked partner is denied (404 from shipment query filter)
+      // 2. Revoked partner is denied across ALL 5 endpoints
       const revoked = buildTwinApp(REVOKED_ORG);
       await revoked.app.ready();
-      const revRes = await revoked.app.inject({ method: 'GET', url: `/api/v1/oneship/shipments/${SHIPMENT_ID}/twin` });
-      expect([403, 404]).toContain(revRes.statusCode);
+      for (const ep of [
+        { method: 'GET' as const, url: `/api/v1/oneship/shipments/${SHIPMENT_ID}/twin` },
+        { method: 'GET' as const, url: `/api/v1/oneship/shipments/${SHIPMENT_ID}/twin/checkpoints` },
+        { method: 'GET' as const, url: `/api/v1/oneship/shipments/${SHIPMENT_ID}/twin/checkpoints/1` },
+        { method: 'GET' as const, url: `/api/v1/oneship/shipments/${SHIPMENT_ID}/twin/diff?from=1&to=1` },
+        { method: 'POST' as const, url: `/api/v1/oneship/shipments/${SHIPMENT_ID}/twin/reconcile` },
+      ]) {
+        const revRes = await revoked.app.inject(ep);
+        expect([403, 404]).toContain(revRes.statusCode);
+      }
       await revoked.app.close();
 
-      // 3. TRANSPORTER sees redacted commercial fields (declaredValue/currency) and cannot reconcile (403)
+      // 3. TRANSPORTER sees redacted commercial fields, redacted checkpoint metadata (no commercial hash/diffSummary leak), and cannot reconcile (403)
       const transporter = buildTwinApp(TRANSPORTER_ORG);
       await transporter.app.ready();
       const trnGet = await transporter.app.inject({ method: 'GET', url: `/api/v1/oneship/shipments/${SHIPMENT_ID}/twin` });
@@ -679,6 +728,12 @@ describe('OneShip Phase 5 Stage 1 — Shipment Digital Twin Core', () => {
       expect(trnGet.json().data.twin.extractions.records[0].fields.declaredValue).toBe('[REDACTED_BY_ROLE]');
       // Canonical state in DB MUST remain unredacted!
       expect(transporter.db.twinState.stateJson.extractions.records[0].fields.declaredValue).toBe(48500.5);
+
+      const trnCps = await transporter.app.inject({ method: 'GET', url: `/api/v1/oneship/shipments/${SHIPMENT_ID}/twin/checkpoints` });
+      expect(trnCps.statusCode).toBe(200);
+      expect(trnCps.json().data.redactionApplied).toBe(true);
+      expect(trnCps.json().data.items[0].stateHashSha256).toBeNull();
+      expect(trnCps.json().data.items[0].diffSummary).toBeNull();
 
       const trnReconcile = await transporter.app.inject({ method: 'POST', url: `/api/v1/oneship/shipments/${SHIPMENT_ID}/twin/reconcile` });
       expect(trnReconcile.statusCode).toBe(403);
@@ -706,6 +761,77 @@ describe('OneShip Phase 5 Stage 1 — Shipment Digital Twin Core', () => {
       expect(throttled.statusCode).toBe(429);
       expect(throttled.headers['retry-after']).toBeDefined();
       await owner.app.close();
+    });
+
+    it('F-1: detects staleness for every omitted authoritative source (Partner, Extraction, ExtRef, IntegrationEvent, AuditLog, and backdated ShipmentEvent)', async () => {
+      const baseTime = new Date('2026-11-29T10:00:00.000Z');
+      const newerTime = new Date('2026-11-29T11:00:00.000Z');
+      const backdatedEventTime = new Date('2026-11-28T05:00:00.000Z');
+
+      function makeProbePrisma(override: Record<string, any>): PrismaClient {
+        const empty = { findFirst: jest.fn(async () => null) };
+        return {
+          shipment: { findFirst: jest.fn(async () => ({ updatedAt: baseTime })) },
+          shipmentPartner: empty,
+          documentVersion: empty,
+          documentExtractionResult: empty,
+          shipmentExternalReference: empty,
+          documentDiscrepancy: empty,
+          shipmentComplianceSnapshot: empty,
+          complianceFindingOverride: empty,
+          issue: empty,
+          shipmentEvent: empty,
+          integrationEvent: empty,
+          auditLog: empty,
+          ...override,
+        } as unknown as PrismaClient;
+      }
+
+      // Baseline -> not stale
+      const baseline = await detectStaleProjection(makeProbePrisma({}), OWNER_ORG, SHIPMENT_ID, baseTime);
+      expect(baseline.isStale).toBe(false);
+
+      // Each of the 5 previously omitted sources triggers isStale: true
+      const cases: Array<[string, Record<string, any>]> = [
+        ['ShipmentPartner', { shipmentPartner: { findFirst: jest.fn(async () => ({ updatedAt: newerTime })) } }],
+        ['DocumentExtractionResult', { documentExtractionResult: { findFirst: jest.fn(async () => ({ updatedAt: newerTime })) } }],
+        ['ShipmentExternalReference', { shipmentExternalReference: { findFirst: jest.fn(async () => ({ createdAt: newerTime })) } }],
+        ['IntegrationEvent', { integrationEvent: { findFirst: jest.fn(async () => ({ receivedAt: newerTime })) } }],
+        ['AuditLog', { auditLog: { findFirst: jest.fn(async () => ({ createdAt: newerTime })) } }],
+        [
+          'Backdated ShipmentEvent (old eventTime, newer createdAt)',
+          {
+            shipmentEvent: {
+              findFirst: jest.fn(async ({ orderBy }: any) =>
+                orderBy?.createdAt ? { createdAt: newerTime } : { eventTime: backdatedEventTime },
+              ),
+            },
+          },
+        ],
+      ];
+
+      for (const [_name, override] of cases) {
+        const probe = await detectStaleProjection(makeProbePrisma(override), OWNER_ORG, SHIPMENT_ID, baseTime);
+        expect(probe.isStale).toBe(true);
+        expect(probe.latestAuthoritativeUpdatedAt?.toISOString()).toBe(newerTime.toISOString());
+      }
+    });
+
+    it('returns 409 DigitalTwinConcurrencyError when optimistic CAS retries are exhausted', async () => {
+      const { db, mockPrisma, prismaOps } = buildTwinApp(OWNER_ORG);
+      // Seed v1
+      await reconcileShipmentDigitalTwin(mockPrisma, OWNER_ORG, SHIPMENT_ID, { triggerEventType: 'seed' });
+      // Mutate authoritative status so v2 update is attempted, then force CAS updateMany to always return count=0
+      db.shipmentStatus = 'delivered';
+      db.shipmentUpdatedAt = new Date('2026-11-30T10:00:00.000Z');
+      prismaOps.shipmentDigitalTwinState.updateMany.mockResolvedValue({ count: 0 });
+
+      await expect(
+        reconcileShipmentDigitalTwin(mockPrisma, OWNER_ORG, SHIPMENT_ID, {
+          triggerEventType: 'cas_exhaustion_test',
+          maxRetries: 3,
+        }),
+      ).rejects.toThrow(DigitalTwinConcurrencyError);
     });
   });
 });
